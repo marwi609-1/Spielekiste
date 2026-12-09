@@ -1,0 +1,1985 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Käferjagd – Labyrinth-Arcade</title>
+<meta name="claude:search" content="Käferjagd ist ein Labyrinth-Arcadespiel im Retro-Stil: Der grüne Mampfi frisst Samen in drei wechselnden Neon-Labyrinthen, während vier bunte Käfer ihn mit unterschiedlichen Jagdstrategien verfolgen. Kraftbeeren machen die Käfer kurz fressbar, Zwischenszenen und ein Demo-Modus runden es ab. Gesteuert wird mit Pfeiltasten, WASD, Wischgesten oder einem Steuerkreuz; ein Maze-Chase-Spiel im Stil klassischer Achtziger-Automaten.">
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    touch-action: none; -webkit-user-select: none; user-select: none;
+    font-family: "Courier New", ui-monospace, monospace;
+  }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  canvas { display: block; }
+
+  /* Steuerkreuz für Touch-Geräte */
+  #pad {
+    display: none; width: 186px; height: 186px; flex: none;
+    grid-template-columns: repeat(3, 62px); grid-template-rows: repeat(3, 62px);
+  }
+  #pad.on { display: grid; }
+  #pad.overlay { position: fixed; right: 14px; bottom: 14px; opacity: 0.45; }
+  #pad button {
+    margin: 3px; border: 2px solid #3a6cff; border-radius: 14px; background: #0b1440;
+    color: #cfe0ff; font: bold 24px/1 sans-serif; touch-action: none; padding: 0;
+  }
+  #pad button.down { background: #3a6cff; color: #fff; }
+  #pad .u { grid-area: 1 / 2; } #pad .l { grid-area: 2 / 1; }
+  #pad .r { grid-area: 2 / 3; } #pad .d { grid-area: 3 / 2; }
+  #padToggle {
+    display: none; position: fixed; bottom: 10px; left: 10px; min-width: 52px; min-height: 44px;
+    border: 1px solid #445; border-radius: 10px; background: rgba(20,24,40,0.8); color: #aab;
+    font: bold 12px "Courier New", monospace;
+  }
+  #padToggle.on { display: block; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Käferjagd Spielfeld"></canvas>
+<div id="pad" aria-label="Steuerkreuz">
+  <button class="u" data-dir="UP" aria-label="hoch">▲</button>
+  <button class="l" data-dir="LEFT" aria-label="links">◀</button>
+  <button class="r" data-dir="RIGHT" aria-label="rechts">▶</button>
+  <button class="d" data-dir="DOWN" aria-label="runter">▼</button>
+</div>
+<button id="padToggle" aria-label="Steuerkreuz ein/aus">PAD</button>
+<script>
+'use strict';
+/* =====================================================================
+   KÄFERJAGD – eigenständiges Labyrinth-Arcade-Spiel (Canvas, Vanilla JS)
+
+   Mampfi frisst sich durch drei wechselnde Labyrinthe, vier Käfer jagen ihn.
+   Die Käfer-KI folgt dem Zielkachel-Prinzip des Genres: Jeder Käfer hat
+   eine eigene Formel für seine Zielkachel und legt eine Kachel im Voraus
+   fest, welche Abzweigung er an der nächsten Kreuzung nimmt – gewählt wird
+   die Richtung mit der kleinsten Luftlinie zum Ziel, nie eine 180°-Wende.
+
+   Aufbau:
+     1. Konstanten & Labyrinthe (Tile-Maps)
+     2. Hilfsfunktionen
+     3. Audio (Web Audio API, synthetisch)
+     4. Rasterbewegung (gemeinsam für alle Figuren)
+     5. Mampfi (Spieler) inkl. Ecken-Abschneiden
+     6. Käfer (Gegner) inkl. KI
+     7. Autopilot (Demo-Modus und automatisches Balancing)
+     8. Partikel
+     9. Game (Zustandsautomat, Level, Punkte, Kollisionen)
+    10. Darstellung (Labyrinth, Figuren, HUD, KI-Ansicht, Zwischenszenen)
+    11. Eingabe, Skalierung, Steuerkreuz, Game-Loop
+   ===================================================================== */
+
+// ---------------------------------------------------------------------
+// 1. Konstanten & Labyrinthe
+// ---------------------------------------------------------------------
+const T = 16;               // logische Kachelgröße in Pixeln
+const COLS = 28, ROWS = 31; // Labyrinth-Größe in Kacheln
+const HUD_TOP = 3;          // Kachelzeilen über dem Labyrinth (Punkte)
+const HUD_BOTTOM = 2;       // Kachelzeilen darunter (Leben, Früchte)
+const VIEW_W = COLS * T;
+const VIEW_H = (ROWS + HUD_TOP + HUD_BOTTOM) * T;
+const STEP = 1 / 60;        // feste Simulationsschrittweite (60 Hz)
+
+/* Legende:  # Wand   . Samen   o Kraftbeere   ' ' Gang ohne Punkt
+             t Tunnel (Käfer langsamer, am Rand wird umgebrochen)
+             H Käfernest (Innenraum)   - Nesttür (nur Käfer)
+   Alle Labyrinthe teilen das Nest in der Mitte, den Ring darum und den
+   Startplatz; der Rest ist jeweils eigenständig. Jedes wurde per Skript
+   geprüft: keine Sackgassen, Gänge 1 Kachel breit, alles erreichbar.   */
+const MAZES = [
+  {
+    name: 'Mondgarten', wall: '#3a6cff', fill: '#0b1440', dot: '#ffd9a8',
+    rows: [
+      '############################',
+      '#...........####...........#',
+      '#.####.####.####.####.####.#',
+      '#o####.####.####.####.####o#',
+      '#.####.####.####.####.####.#',
+      '#..........................#',
+      '#.####.##.########.##.####.#',
+      '#.####.##.########.##.####.#',
+      '#......##...####...##......#',
+      '######.####.####.####.######',
+      '###### #### #### #### ######',
+      '###### ##          ## ######',
+      '###### ## ###--### ## ######',
+      '###### ## #HHHHHH# ## ######',
+      'tttttt    #HHHHHH#    tttttt',
+      '###### ## #HHHHHH# ## ######',
+      '###### ## ######## ## ######',
+      '###### ##          ## ######',
+      '###### ## ######## ## ######',
+      '######.##.########.##.######',
+      '#..........................#',
+      '#.####.##.##.##.##.##.####.#',
+      '#.####.##.##.##.##.##.####.#',
+      '#o..##....##.  .##....##..o#',
+      '###.##.##############.##.###',
+      '###.##.##############.##.###',
+      '#......##..........##......#',
+      '#.#######.########.#######.#',
+      '#.#######.########.#######.#',
+      '#..........................#',
+      '############################',
+    ],
+  },
+  {
+    name: 'Blütenhof', wall: '#e0479e', fill: '#2c0820', dot: '#ffe7f3',
+    rows: [
+      '############################',
+      '#..........................#',
+      '#o###.###.##.##.##.###.###o#',
+      '#.###.###.##.##.##.###.###.#',
+      '#..........................#',
+      '#.###.###.##.##.##.###.###.#',
+      '#.###.###.##.##.##.###.###.#',
+      '#.........##....##.........#',
+      '######.##.########.##.######',
+      '######.##.########.##.######',
+      '###### ## ######## ## ######',
+      '###### ##          ## ######',
+      '###### ## ###--### ## ######',
+      '###### ## #HHHHHH# ## ######',
+      'ttttt     #HHHHHH#     ttttt',
+      '###### ## #HHHHHH# ## ######',
+      '###### ## ######## ## ######',
+      '###### ##          ## ######',
+      '###### ## ######## ## ######',
+      '######.##.########.##.######',
+      '#..........................#',
+      '#.##.####.########.####.##.#',
+      '#.##.####.########.####.##.#',
+      '#............  ............#',
+      '####.#####.######.#####.####',
+      '####.#####.######.#####.####',
+      '#..........#....#..........#',
+      '#.#####.####.##.####.#####.#',
+      '#o#####.####.##.####.#####o#',
+      '#..........................#',
+      '############################',
+    ],
+  },
+  {
+    name: 'Moosgrotte', wall: '#22c7a9', fill: '#062a26', dot: '#e8ffd0',
+    rows: [
+      '############################',
+      '#......##..........##......#',
+      '#.####.##.########.##.####.#',
+      '#o####.##.########.##.####o#',
+      '#.####.##.########.##.####.#',
+      '#..........................#',
+      '###.##.##.##.##.##.##.##.###',
+      '###.##.##.##.##.##.##.##.###',
+      '###.##.##....##....##.##.###',
+      'ttt....##.########.##....ttt',
+      '###### ## ######## ## ######',
+      '######                ######',
+      '###### ## ###--### ## ######',
+      '###### ## #HHHHHH# ## ######',
+      '###### ## #HHHHHH# ## ######',
+      '###### ## #HHHHHH# ## ######',
+      '###### ## ######## ## ######',
+      '######                ######',
+      '###### ## ######## ## ######',
+      'ttt....##.########.##....ttt',
+      '###.##.##.########.##.##.###',
+      '###.##.##.########.##.##.###',
+      '###.##.##.########.##.##.###',
+      '#............  ............#',
+      '#.#.########.##.########.#.#',
+      '#.#.########.##.########.#.#',
+      '#.#.......##....##.......#.#',
+      '#.#######.########.#######.#',
+      '#o#######.########.#######o#',
+      '#..........................#',
+      '############################',
+    ],
+  },
+];
+
+/** Welches Labyrinth gehört zu welchem Level? */
+function mazeForLevel(L) {
+  if (L <= 2) return 0;
+  if (L <= 5) return 1;
+  if (L <= 9) return 2;
+  return Math.floor((L - 10) / 4) % 3;   // danach im Wechsel, je 4 Level
+}
+
+const NEST_DOOR_X = 14.0;   // Mitte der Nesttür (zwischen Spalte 13 und 14)
+const NEST_EXIT_Y = 11.5;   // Kachelmitte direkt über der Tür
+const NEST_MID_Y = 14.5;    // mittlere Zeile im Nest
+const PLAYER_START = { x: 14.0, y: 23.5 };
+const FRUIT_POS = { x: 14.0, y: 17.5 };
+
+// Basisgeschwindigkeit in Kacheln/Sekunde („100 %“). Alle Figuren laufen
+// mit einem Prozentsatz davon (siehe levelSpec()).
+const BASE_SPEED = 9.0;
+// Ecken abschneiden: so weit (in Kacheln) vor oder nach einer Kachelmitte
+// wird eine Querrichtung schon angenommen.
+const CORNER_WINDOW = 0.4;
+
+const STORE = { high: 'kaeferjagd.highscore', pad: 'kaeferjagd.pad' };
+function storeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function storeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+// ---------------------------------------------------------------------
+// 2. Hilfsfunktionen
+// ---------------------------------------------------------------------
+const DIR = {
+  NONE:  { x: 0,  y: 0,  name: 'none'  },
+  UP:    { x: 0,  y: -1, name: 'up'    },
+  LEFT:  { x: -1, y: 0,  name: 'left'  },
+  DOWN:  { x: 0,  y: 1,  name: 'down'  },
+  RIGHT: { x: 1,  y: 0,  name: 'right' },
+};
+// Reihenfolge ist wichtig: bei Gleichstand gewinnt die zuerst genannte
+// Richtung (oben > links > unten > rechts) – so bleibt die KI deterministisch.
+const DIR_ORDER = [DIR.UP, DIR.LEFT, DIR.DOWN, DIR.RIGHT];
+const opposite = d => d === DIR.UP ? DIR.DOWN : d === DIR.DOWN ? DIR.UP :
+                      d === DIR.LEFT ? DIR.RIGHT : d === DIR.RIGHT ? DIR.LEFT : DIR.NONE;
+const mod = (a, n) => ((a % n) + n) % n;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist2 = (ax, ay, bx, by) => (ax - bx) ** 2 + (ay - by) ** 2;
+const EPS = 1e-6;
+
+let mazeIndex = 0;
+let maze = [];     // veränderliche Kopie (Punkte verschwinden)
+
+function loadMaze(i) {
+  mazeIndex = i;
+  maze = MAZES[i].rows.map(r => r.split(''));
+}
+loadMaze(0);
+const countDots = () => maze.reduce((n, row) => n + row.filter(ch => ch === '.' || ch === 'o').length, 0);
+
+/** Kachel an (c, r); horizontal wird (für die Tunnel) umgebrochen. */
+function tileAt(c, r) {
+  if (r < 0 || r >= ROWS) return '#';
+  return maze[r][mod(c, COLS)];
+}
+/** Begehbar für Figuren auf dem Raster? Nest und Tür sind gesperrt; das
+ *  Ein- und Ausfahren der Käfer wird separat (geskriptet) erledigt.     */
+function walkable(c, r) {
+  const t = tileAt(c, r);
+  return t !== '#' && t !== 'H' && t !== '-';
+}
+const inTunnel = (x, y) => tileAt(Math.floor(x), Math.floor(y)) === 't';
+
+// ---------------------------------------------------------------------
+// 3. Audio – kleine Synthesizer-Effekte mit der Web Audio API
+// ---------------------------------------------------------------------
+const Sound = {
+  ctx: null, master: null, muted: false, silent: false,
+  loop: null, loopMode: null, chompToggle: false,
+
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.25;
+      this.master.connect(this.ctx.destination);
+    } catch (e) { this.ctx = null; }
+  },
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) this.master.gain.value = this.muted ? 0 : 0.25;
+  },
+  /** Einzelton mit Frequenzverlauf. */
+  tone(f0, f1, dur, type = 'square', vol = 0.5, delay = 0) {
+    if (!this.ctx || this.silent) return;
+    const t = this.ctx.currentTime + delay;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  melody(notes, step, type = 'square', vol = 0.2, bass = true) {
+    notes.forEach((f, i) => {
+      if (!f) return;
+      this.tone(f, f, step * 0.9, type, vol, i * step);
+      if (bass) this.tone(f / 2, f / 2, step * 0.9, 'triangle', vol * 1.3, i * step);
+    });
+  },
+  chomp() {
+    this.chompToggle = !this.chompToggle;
+    if (this.chompToggle) this.tone(520, 260, 0.07, 'triangle', 0.5);
+    else this.tone(300, 560, 0.07, 'triangle', 0.5);
+  },
+  power()     { this.tone(200, 900, 0.25, 'square', 0.25); },
+  eatBug()    { this.tone(120, 1400, 0.35, 'sawtooth', 0.25); },
+  fruit()     { [660, 880, 1320].forEach((f, i) => this.tone(f, f, 0.08, 'square', 0.25, i * 0.07)); },
+  extraLife() { [523, 659, 784, 1047, 784, 1047].forEach((f, i) => this.tone(f, f, 0.1, 'square', 0.25, i * 0.1)); },
+  death() {
+    for (let i = 0; i < 8; i++) this.tone(700 - i * 70, 350 - i * 40, 0.16, 'square', 0.3, i * 0.14);
+    this.tone(180, 60, 0.4, 'triangle', 0.5, 1.15);
+  },
+  // Eigene, kurze Melodien (keine Übernahme fremder Musik)
+  intro()        { this.melody([392, 523, 659, 523, 587, 784, 659, 587, 523, 659, 784, 1047], 0.17, 'square', 0.22); },
+  levelClear()   { this.melody([784, 988, 1175, 1568], 0.12, 'square', 0.2, false); },
+  intermission() {
+    this.melody([523, 0, 659, 523, 784, 0, 659, 0, 587, 659, 523, 0, 440, 523, 587, 0,
+                 523, 0, 659, 523, 784, 0, 1047, 0, 988, 784, 659, 587, 523, 0, 0, 0], 0.15, 'square', 0.18);
+  },
+
+  /** Hintergrundschleife: 'siren' (normal), 'fright' (Käfer verängstigt),
+   *  'eyes' (Augen laufen heim) oder null. Die Sirene wird mit dem
+   *  Spielfortschritt (intensity 0..1) höher UND schneller.              */
+  setLoop(mode, intensity = 0) {
+    if (!this.ctx) return;
+    if (this.silent) mode = null;
+    if (mode === this.loopMode) {
+      if (mode === 'siren' && this.loop) {
+        const now = this.ctx.currentTime;
+        this.loop.base.setTargetAtTime(180 + intensity * 170, now, 0.4);
+        this.loop.lfo.frequency.setTargetAtTime(3 + intensity * 4.5, now, 0.4);
+      }
+      return;
+    }
+    if (this.loop) { try { this.loop.stop(); } catch (e) {} this.loop = null; }
+    this.loopMode = mode;
+    if (!mode) return;
+    const c = this.ctx;
+    const osc = c.createOscillator(), lfo = c.createOscillator();
+    const lfoGain = c.createGain(), g = c.createGain();
+    const cfg = {
+      siren:  { type: 'sine',     rate: 3 + intensity * 4.5, depth: 70,  vol: 0.07, base: 180 + intensity * 170 },
+      fright: { type: 'square',   rate: 9,  depth: 120, vol: 0.05, base: 260 },
+      eyes:   { type: 'sawtooth', rate: 14, depth: 400, vol: 0.04, base: 900 },
+    }[mode];
+    osc.type = cfg.type; lfo.frequency.value = cfg.rate; lfoGain.gain.value = cfg.depth; g.gain.value = cfg.vol;
+    lfo.connect(lfoGain); lfoGain.connect(osc.frequency);
+    let base = null, baseParam;
+    if (c.createConstantSource) {
+      osc.frequency.value = 0;
+      base = c.createConstantSource(); base.offset.value = cfg.base;
+      base.connect(osc.frequency); base.start(); baseParam = base.offset;
+    } else {
+      osc.frequency.value = cfg.base; baseParam = osc.frequency;
+    }
+    osc.connect(g); g.connect(this.master);
+    osc.start(); lfo.start();
+    this.loop = { lfo, base: baseParam, stop: () => { osc.stop(); lfo.stop(); if (base) base.stop(); } };
+  },
+};
+
+/** Kurze Vibration auf Mobilgeräten (wird still ignoriert, wo nicht erlaubt). */
+function vibrate(pattern) {
+  if (game.demo) return;
+  try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) {}
+}
+
+// ---------------------------------------------------------------------
+// 4. Rasterbewegung
+// ---------------------------------------------------------------------
+/*  Positionen werden in Kachel-Einheiten gespeichert; die Mitte der
+    Kachel (c, r) liegt bei (c + 0.5, r + 0.5). Figuren bewegen sich auf
+    den Mittellinien. Richtungsentscheidungen fallen in Kachelmitten.
+    moveOnGrid() läuft die Strecke `dist` ab, rastet in jeder überquerten
+    Kachelmitte ein und ruft dort `onCenter` auf.                         */
+function isCentered(v) { return Math.abs((v - 0.5) - Math.round(v - 0.5)) < EPS; }
+
+function moveOnGrid(e, dist, onCenter) {
+  let guard = 0;
+  while (dist > EPS && guard++ < 8) {
+    if (isCentered(e.x) && isCentered(e.y)) {
+      e.x = Math.round(e.x - 0.5) + 0.5;
+      e.y = Math.round(e.y - 0.5) + 0.5;
+      onCenter(e);
+      if (e.dir === DIR.NONE) return;
+      const c = Math.floor(e.x), r = Math.floor(e.y);
+      if (!walkable(c + e.dir.x, r + e.dir.y)) return;
+    }
+    // Entfernung bis zur nächsten Kachelmitte entlang der Bewegungsachse
+    const horiz = e.dir.x !== 0;
+    const p = horiz ? e.x : e.y;
+    const sgn = horiz ? e.dir.x : e.dir.y;
+    const k = p - 0.5;
+    const nextCenter = sgn > 0 ? Math.floor(k + EPS) + 1.5 : Math.ceil(k - EPS) - 0.5;
+    const toCenter = Math.abs(nextCenter - p);
+    const d = Math.min(dist, toCenter);
+    if (horiz) e.x += sgn * d; else e.y += sgn * d;
+    if (d === toCenter) { if (horiz) e.x = nextCenter; else e.y = nextCenter; }
+    dist -= d;
+    // Tunnel: links raus, rechts rein (und umgekehrt)
+    if (e.x <= -0.5) e.x += COLS;
+    else if (e.x >= COLS + 0.5) e.x -= COLS;
+  }
+}
+
+/** Kachel, deren Mitte die Figur als nächstes erreicht (bzw. auf der sie steht). */
+function headingTile(e) {
+  if (e.dir === DIR.NONE || (isCentered(e.x) && isCentered(e.y))) return { c: mod(Math.floor(e.x), COLS), r: Math.floor(e.y) };
+  const horiz = e.dir.x !== 0, p = horiz ? e.x : e.y, sgn = horiz ? e.dir.x : e.dir.y, k = p - 0.5;
+  const n = sgn > 0 ? Math.floor(k + EPS) + 1 : Math.ceil(k - EPS) - 1;
+  return horiz ? { c: mod(n, COLS), r: Math.floor(e.y) } : { c: mod(Math.floor(e.x), COLS), r: n };
+}
+
+// ---------------------------------------------------------------------
+// 5. Mampfi (Spieler)
+// ---------------------------------------------------------------------
+class Mampfi {
+  constructor() { this.reset(); }
+  reset() {
+    this.x = PLAYER_START.x; this.y = PLAYER_START.y;
+    this.dir = DIR.LEFT;      // aktuelle Laufrichtung
+    this.want = DIR.LEFT;     // gepufferte Wunschrichtung (Eingabe)
+    this.face = DIR.LEFT;     // Blickrichtung (bleibt beim Stehen erhalten)
+    this.mouth = 0;           // Animationsphase
+    this.stall = 0;           // kurzer Halt nach dem Fressen eines Samens
+  }
+
+  update(dt, speed) {
+    if (this.stall > 0) { this.stall -= dt; return; }
+
+    // Umkehren ist jederzeit sofort erlaubt, auch zwischen zwei Kachelmitten.
+    if (this.want !== DIR.NONE && this.want === opposite(this.dir)) this.dir = this.want;
+    // Aus dem Stand losgehen (die Kachelmitten-Logik prüft, ob frei).
+    if (this.dir === DIR.NONE && this.want !== DIR.NONE) this.dir = this.want;
+
+    // ---- Ecken abschneiden ----------------------------------------
+    // Eine Querrichtung wird schon bis CORNER_WINDOW vor (oder nach) der
+    // Kachelmitte angenommen, wenn dort abgebogen werden kann. Mampfi
+    // läuft dann kurz diagonal, bis er wieder auf der Mittellinie ist –
+    // das fühlt sich direkter an und bringt an Kurven etwas Vorsprung.
+    if (this.want !== DIR.NONE && this.dir !== DIR.NONE &&
+        this.want !== this.dir && this.want !== opposite(this.dir)) {
+      const horiz = this.dir.x !== 0;
+      const p = horiz ? this.x : this.y;
+      const nc = Math.round(p - 0.5) + 0.5;            // nächstgelegene Mitte
+      const off = Math.abs(p - nc);
+      if (off > EPS && off <= CORNER_WINDOW) {
+        const c = horiz ? mod(Math.floor(nc), COLS) : Math.floor(this.x);
+        const r = horiz ? Math.floor(this.y) : Math.floor(nc);
+        if (walkable(c + this.want.x, r + this.want.y)) this.dir = this.want;
+      }
+    }
+
+    const d = speed * dt;
+    const before = this.x * 31 + this.y;
+    // Querachse zur Mittellinie ziehen (diagonale Phase beim Abbiegen)
+    if (this.dir !== DIR.NONE) {
+      const key = this.dir.x !== 0 ? 'y' : 'x';
+      const target = Math.round(this[key] - 0.5) + 0.5;
+      const off = target - this[key];
+      if (Math.abs(off) > EPS) this[key] += Math.sign(off) * Math.min(d, Math.abs(off));
+    }
+    moveOnGrid(this, d, me => {
+      // In einer Kachelmitte: Wunschrichtung übernehmen, wenn frei,
+      // sonst geradeaus weiter, sonst stehen bleiben.
+      const c = Math.floor(me.x), r = Math.floor(me.y);
+      if (me.want !== DIR.NONE && walkable(c + me.want.x, r + me.want.y)) me.dir = me.want;
+      else if (me.dir !== DIR.NONE && !walkable(c + me.dir.x, r + me.dir.y)) { me.face = me.dir; me.dir = DIR.NONE; }
+    });
+    if (this.dir !== DIR.NONE) this.face = this.dir;
+    if (this.x * 31 + this.y !== before) this.mouth += dt * 14;  // Mund nur in Bewegung
+  }
+  get tileX() { return mod(Math.floor(this.x), COLS); }
+  get tileY() { return Math.floor(this.y); }
+}
+
+// ---------------------------------------------------------------------
+// 6. Käfer (Gegner) und ihre KI
+// ---------------------------------------------------------------------
+/*  Zustände eines Käfers (state):
+      'nest'     – wartet im Nest und wippt auf und ab
+      'leaving'  – fährt geskriptet zur Tür und hinaus
+      'active'   – läuft auf dem Raster; Verhalten je nach globalem Modus
+                   (SCATTER oder CHASE) bzw. eigenem frightened-Flag
+      'eaten'    – nur noch Augen; eilt zur Tür zurück
+      'entering' – Augen fahren geskriptet ins Nest, dann Wiederbelebung
+
+    Globaler Modus (für alle aktiven Käfer gleich):
+      SCATTER – jeder Käfer läuft zu „seiner“ Ecke (außerhalb des Labyrinths,
+                er umkreist deshalb den Wandblock in dieser Ecke).
+      CHASE   – jeder Käfer verfolgt Mampfi mit seiner eigenen Zielformel.
+    Zusätzlich pro Käfer:
+      frightened – nach einer Kraftbeere: blau, langsam, Zufallswahl an
+                   Kreuzungen, kann gefressen werden.                       */
+
+const BUG_DEFS = [
+  // Name, Farben, Scatter-Ecke (Zielkachel), Nest-Position, Rolle
+  { name: 'Rasko', color: '#ff3b30', shell2: '#b0150c', corner: { c: 25, r: -3 }, home: { x: 14.0, y: NEST_MID_Y }, role: 'Jäger'    },
+  { name: 'Pina',  color: '#ff7ad9', shell2: '#c0399e', corner: { c: 2,  r: -3 }, home: { x: 14.0, y: NEST_MID_Y }, role: 'Lauerer'  },
+  { name: 'Tiko',  color: '#2ee6e6', shell2: '#109a9a', corner: { c: 27, r: 31 }, home: { x: 12.0, y: NEST_MID_Y }, role: 'Taktiker' },
+  { name: 'Olli',  color: '#ffa23a', shell2: '#c0640c', corner: { c: 0,  r: 31 }, home: { x: 16.0, y: NEST_MID_Y }, role: 'Zauderer' },
+];
+
+class Bug {
+  constructor(index) {
+    this.i = index;
+    Object.assign(this, BUG_DEFS[index]);
+    this.reset();
+  }
+  reset() {
+    if (this.i === 0) {           // Rasko startet bereits außerhalb des Nests
+      this.x = NEST_DOOR_X; this.y = NEST_EXIT_Y; this.state = 'active'; this.dir = DIR.LEFT;
+    } else {
+      this.x = this.home.x; this.y = this.home.y; this.state = 'nest';
+      this.dir = this.i === 1 ? DIR.DOWN : DIR.UP;
+    }
+    this.nextDir = null;          // im Voraus festgelegte Abzweigung
+    this.frightened = false;
+    this.justEaten = false;
+    this.reverseRequested = false;
+    this.anim = this.i * 1.7;
+  }
+
+  /* ---------------- Zielkachel-Berechnung (Herz der KI) ----------------
+     Gibt die Zielkachel {c, r} für den CHASE-Modus zurück. Sie darf
+     außerhalb des Labyrinths oder in einer Wand liegen – sie ist nur ein
+     Orientierungspunkt für die Distanzberechnung an Kreuzungen.          */
+  chaseTarget(game) {
+    const p = game.player;
+    const pc = p.tileX, pr = p.tileY;
+    const f = p.face;              // Blickrichtung von Mampfi
+    switch (this.i) {
+      case 0:
+        // RASKO (rot, „Jäger“): Ziel ist exakt die Kachel, auf der Mampfi steht.
+        // Ergebnis: verfolgt ihn hartnäckig von hinten.
+        return { c: pc, r: pr };
+
+      case 1:
+        // PINA (pink, „Lauerer“): Ziel liegt 4 Kacheln VOR Mampfi in dessen
+        // Blickrichtung. Sie versucht so, ihm den Weg abzuschneiden.
+        // (Im Arcade-Vorbild des Genres gab es hier einen Überlauf-Fehler
+        //  bei Blick nach oben – der ist hier bewusst NICHT nachgebaut.)
+        return { c: pc + f.x * 4, r: pr + f.y * 4 };
+
+      case 2: {
+        // TIKO (türkis, „Taktiker“) – vektorbasierte Formel:
+        //   1. Drehpunkt P = 2 Kacheln vor Mampfi (in Blickrichtung).
+        //   2. Vektor V = P − Position von Rasko (rot).
+        //   3. Ziel     = P + V   (Raskos Position, an P gespiegelt).
+        // Ist Rasko weit weg, zielt Tiko weit über Mampfi hinaus; ist Rasko
+        // nah, zielt Tiko dicht auf Mampfi. Zusammen bilden sie eine Zange.
+        const piv = { c: pc + f.x * 2, r: pr + f.y * 2 };
+        const red = game.bugs[0];
+        const rc = Math.floor(red.x), rr = Math.floor(red.y);
+        return { c: piv.c + (piv.c - rc), r: piv.r + (piv.r - rr) };
+      }
+
+      case 3: {
+        // OLLI (orange, „Zauderer“): Ist er MEHR als 8 Kacheln von Mampfi
+        // entfernt (Luftlinie), jagt er ihn wie Rasko. Kommt er näher, gibt er
+        // auf und läuft zu seiner Scatter-Ecke unten links. Dadurch pendelt er
+        // oft in sicherem Abstand – unberechenbar, aber selten gefährlich.
+        const d = Math.sqrt(dist2(this.x, this.y, p.x, p.y));
+        return d > 8 ? { c: pc, r: pr } : { c: this.corner.c, r: this.corner.r };
+      }
+    }
+  }
+
+  /** Aktuelle Zielkachel je nach Zustand und Modus (null = Zufall). */
+  currentTarget(game) {
+    if (this.state === 'eaten') return { c: 13, r: 11 };          // vor die Nesttür
+    if (this.frightened) return null;
+    // Rasko ignoriert Scatter, wenn er „in Eile“ ist (siehe Game.elroy).
+    if (game.mode === 'scatter' && !(this.i === 0 && game.elroy > 0)) return this.corner;
+    return this.chaseTarget(game);
+  }
+
+  /* ---------------- Richtungswahl für eine Kachel ----------------
+     Bestimmt, wohin der Käfer an Kachel (c, r) abbiegt, wenn er sie in
+     Richtung dirIn betritt. Regeln:
+       • Nie umdrehen: die Gegenrichtung von dirIn ist ausgeschlossen.
+       • Mögliche Richtungen: alle begehbaren Nachbarn.
+       • Verängstigt: zufällige Wahl unter den möglichen Richtungen.
+       • Sonst: die Richtung, deren NÄCHSTE Kachel die kleinste (quadrierte)
+         Luftlinie zur Zielkachel hat; Gleichstand → oben, links, unten, rechts.
+     Das ist kein Kürzeste-Wege-Algorithmus, sondern eine gierige
+     Ein-Schritt-Heuristik. Genau das macht die Käfer berechenbar und
+     lässt den Spieler Muster lernen.                                    */
+  decide(c, r, dirIn, game) {
+    const back = opposite(dirIn);
+    const options = DIR_ORDER.filter(d => d !== back && walkable(c + d.x, r + d.y));
+    if (options.length === 0) return back;            // Sackgasse (gibt es nicht)
+    if (options.length === 1) return options[0];
+    const tgt = this.currentTarget(game);
+    if (!tgt) return options[Math.floor(Math.random() * options.length)];
+    let best = options[0], bestD = Infinity;
+    for (const d of options) {
+      const dd = dist2(c + d.x, r + d.y, tgt.c, tgt.r);
+      if (dd < bestD) { bestD = dd; best = d; }
+    }
+    return best;
+  }
+
+  /* ---------------- Ankunft in einer Kachelmitte ----------------
+     Vorausschau um eine Kachel: Beim Erreichen einer Mitte wird die
+     bereits vorher festgelegte Abzweigung (nextDir) ausgeführt und sofort
+     die Entscheidung für die NÄCHSTE Kachel getroffen. So „weiß“ der Käfer
+     schon beim Betreten einer Kachel, wo er abbiegt – die Augen zeigen
+     die kommende Richtung, und die Bewegung wirkt flüssiger.            */
+  onCenter(game) {
+    const c = mod(Math.floor(this.x), COLS), r = Math.floor(this.y);
+    if (this.reverseRequested) {
+      this.reverseRequested = false;
+      const back = opposite(this.dir);
+      if (walkable(c + back.x, r + back.y)) this.dir = back;
+    } else if (this.nextDir && this.nextDir !== opposite(this.dir) &&
+               walkable(c + this.nextDir.x, r + this.nextDir.y)) {
+      this.dir = this.nextDir;
+    } else {
+      this.dir = this.decide(c, r, this.dir, game);
+    }
+    this.nextDir = this.decide(c + this.dir.x, r + this.dir.y, this.dir, game);
+  }
+
+  speed(game) {
+    const s = game.spec;
+    if (this.state === 'eaten' || this.state === 'entering') return BASE_SPEED * 1.9;
+    if (this.state === 'nest' || this.state === 'leaving') return BASE_SPEED * 0.45;
+    if (inTunnel(this.x, this.y)) return BASE_SPEED * s.bugTunnel;
+    if (this.frightened) return BASE_SPEED * s.bugFright;
+    if (this.i === 0 && game.elroy === 2) return BASE_SPEED * (s.bug + 0.10);
+    if (this.i === 0 && game.elroy === 1) return BASE_SPEED * (s.bug + 0.05);
+    return BASE_SPEED * s.bug;
+  }
+
+  update(dt, game) {
+    this.anim += dt;
+    const d = this.speed(game) * dt;
+    switch (this.state) {
+      case 'nest': {
+        // Auf und ab wippen, bis der Käfer freigelassen wird.
+        const top = NEST_MID_Y - 0.5, bot = NEST_MID_Y + 0.5;
+        this.y += (this.dir === DIR.UP ? -1 : 1) * d;
+        if (this.y <= top) { this.y = top; this.dir = DIR.DOWN; }
+        if (this.y >= bot) { this.y = bot; this.dir = DIR.UP; }
+        break;
+      }
+      case 'leaving': {
+        // Erst waagrecht zur Türmitte, dann senkrecht hinaus.
+        if (Math.abs(this.x - NEST_DOOR_X) > EPS) {
+          const s = Math.sign(NEST_DOOR_X - this.x);
+          this.dir = s > 0 ? DIR.RIGHT : DIR.LEFT;
+          this.x += s * Math.min(d, Math.abs(NEST_DOOR_X - this.x));
+        } else {
+          this.dir = DIR.UP;
+          this.y -= d;
+          if (this.y <= NEST_EXIT_Y) {
+            this.y = NEST_EXIT_Y; this.state = 'active';
+            this.dir = DIR.LEFT;   // verlässt das Nest immer nach links
+            this.nextDir = null;
+            this.reverseRequested = false;
+          }
+        }
+        break;
+      }
+      case 'active':
+      case 'eaten': {
+        // Moduswechsel zwischen zwei Kachelmitten: sofort umdrehen
+        // (die Kachel hinter dem Käfer ist immer begehbar).
+        if (this.reverseRequested && this.state === 'active' && !(isCentered(this.x) && isCentered(this.y))) {
+          this.reverseRequested = false;
+          this.dir = opposite(this.dir);
+          this.nextDir = null;
+        }
+        let atDoor = false;
+        moveOnGrid(this, d, () => {
+          // Augen erreichen die Kachel vor der Nesttür → Rasterbewegung beenden
+          if (this.state === 'eaten' && Math.abs(this.y - NEST_EXIT_Y) < EPS &&
+              Math.abs(this.x - NEST_DOOR_X) < 0.6) { atDoor = true; this.dir = DIR.NONE; return; }
+          this.onCenter(game);
+        });
+        if (atDoor) { this.x = NEST_DOOR_X; this.state = 'entering'; this.dir = DIR.DOWN; this.nextDir = null; }
+        break;
+      }
+      case 'entering': {
+        // Hinunter in die Nestmitte, dann zur eigenen Nest-Position, dann neu starten.
+        if (this.y < NEST_MID_Y - EPS) {
+          this.dir = DIR.DOWN; this.y = Math.min(NEST_MID_Y, this.y + d);
+        } else if (Math.abs(this.x - this.home.x) > EPS) {
+          const s = Math.sign(this.home.x - this.x);
+          this.dir = s > 0 ? DIR.RIGHT : DIR.LEFT;
+          this.x += s * Math.min(d, Math.abs(this.home.x - this.x));
+        } else {
+          this.state = 'leaving'; this.frightened = false;   // wiederbelebt
+        }
+        break;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// 7. Autopilot – steuert Mampfi im Demo-Modus und beim Balancing-Test
+// ---------------------------------------------------------------------
+/*  Idee: Ein Feld ist „sicher“, wenn Mampfi es deutlich früher erreicht
+    als jeder gefährliche Käfer. Dazu zwei Breitensuchen:
+      • bugTime[f]   – früheste Ankunftszeit irgendeines Käfers auf Feld f
+      • eigene Suche – Ankunftszeit von Mampfi, nur über sichere Felder
+    Ziel ist der nächste sichere Samen (oder ein verängstigter Käfer, die
+    Frucht). Gibt es keinen, steuert er das Feld mit dem größten Vorsprung
+    an – also weg von den Käfern.                                          */
+const Autopilot = {
+  margin: 0.2,                        // Sicherheitsabstand unterwegs (Sekunden)
+  goalLead: 0.6,                      // Mindestvorsprung am Ziel (Fluchtweg danach)
+  bugTime: new Float32Array(COLS * ROWS),
+  danger: new Uint8Array(COLS * ROWS), // nur für die KI-Ansicht
+
+  computeBugTimes(game) {
+    const BT = this.bugTime; BT.fill(Infinity);
+    for (const b of game.bugs) {
+      const leavingOut = b.state === 'leaving' && b.y < NEST_MID_Y;
+      const threat = (b.state === 'active' && (!b.frightened || game.frightTimer < 1.0)) || leavingOut;
+      if (!threat) continue;
+      // vorsichtig gerechnet: immer mit normalem Käfertempo (+ Eile bei Rasko)
+      const v = BASE_SPEED * (game.spec.bug + (b.i === 0 && game.elroy ? 0.1 : 0));
+      const q = [];
+      const push = (c, r, t) => { const k = r * COLS + c; if (t < BT[k]) { BT[k] = t; q.push([c, r, t]); } };
+      if (leavingOut) push(13, 11, (b.y - NEST_EXIT_Y) / v);
+      else {
+        push(mod(Math.floor(b.x), COLS), Math.floor(b.y), 0);
+        const h = headingTile(b);
+        push(h.c, h.r, 0);
+      }
+      for (let i = 0; i < q.length; i++) {
+        const [c, r, t] = q[i];
+        if (t > 4) continue;
+        for (const d of DIR_ORDER) {
+          const nc = mod(c + d.x, COLS), nr = r + d.y;
+          if (walkable(nc, nr)) push(nc, nr, t + 1 / v);
+        }
+      }
+    }
+  },
+
+  isGoal(game, c, r) {
+    const t = maze[r][c];
+    if (t === '.' || t === 'o') return true;
+    if (game.fruit && (c === 13 || c === 14) && r === 17) return true;
+    if (game.frightTimer > 1.5) {
+      for (const b of game.bugs) {
+        if (b.state === 'active' && b.frightened && mod(Math.floor(b.x), COLS) === c && Math.floor(b.y) === r) return true;
+      }
+    }
+    return false;
+  },
+
+  /** Bevorzugte Richtung: kürzester sicherer Weg zum nächsten Ziel. */
+  preferred(game) {
+    const p = game.player;
+    this.computeBugTimes(game);
+    const BT = this.bugTime, D = this.danger;
+    const vp = BASE_SPEED * (game.frightTimer > 0 ? game.spec.playerFright : game.spec.player);
+    const from = headingTile(p);
+    const centered = isCentered(p.x) && isCentered(p.y);
+    // Restweg bis zur Mitte des Zielfelds
+    let rest = 0;
+    if (!centered && p.dir !== DIR.NONE) {
+      const k = (p.dir.x !== 0 ? p.x : p.y) - 0.5, sgn = p.dir.x + p.dir.y;
+      rest = sgn > 0 ? Math.ceil(k) - k : k - Math.floor(k);
+    }
+    for (let i = 0; i < D.length; i++) D[i] = BT[i] < Infinity && BT[i] < 1.2 ? 1 : 0;
+
+    // Breitensuche über sichere Felder; erste Richtung wird mitgeführt
+    const first = new Int8Array(COLS * ROWS).fill(-1);
+    const arrive = new Float32Array(COLS * ROWS);
+    const t0 = rest / vp;
+    const startSafe = t0 + this.margin * 0.5 < BT[from.r * COLS + from.c];
+    let bestFlee = -1, bestLead = -Infinity;
+    // Zufällige Reihenfolge der Nachbarn: bei gleich weiten Zielen wählt der
+    // Autopilot mal so, mal so – wie ein Mensch. Ohne das läuft jede Partie
+    // identisch und eine einzige Falle verzerrt die Balancing-Statistik.
+    const order = [0, 1, 2, 3];
+    for (let i = 3; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+    if (startSafe) {
+      const q = [[from.c, from.r]];
+      first[from.r * COLS + from.c] = 4; arrive[from.r * COLS + from.c] = t0;
+      for (let i = 0; i < q.length; i++) {
+        const [c, r] = q[i], k0 = r * COLS + c;
+        const lead = BT[k0] - arrive[k0];
+        if (i > 0 && lead >= this.goalLead && this.isGoal(game, c, r)) return DIR_ORDER[first[k0]];
+        if (i > 0 && lead > bestLead) { bestLead = lead; bestFlee = first[k0]; }
+        for (const k of order) {
+          const d = DIR_ORDER[k];
+          const nc = mod(c + d.x, COLS), nr = r + d.y, kk = nr * COLS + nc;
+          if (!walkable(nc, nr) || first[kk] !== -1) continue;
+          // Zwischen zwei Mitten nicht sofort zurückplanen (sonst Pendeln)
+          if (i === 0 && !centered && d === opposite(p.dir)) continue;
+          const ta = arrive[k0] + 1 / vp;
+          if (ta + this.margin >= BT[kk]) continue;          // Käfer wäre früher da
+          first[kk] = i === 0 ? k : first[k0]; arrive[kk] = ta;
+          q.push([nc, nr]);
+        }
+      }
+      if (bestFlee >= 0) return DIR_ORDER[bestFlee];
+    }
+    // Zielfeld unsicher oder eingekesselt: Richtung mit dem größten Käfer-Abstand
+    if (!centered && !startSafe) return opposite(p.dir);
+    let best = p.dir === DIR.NONE ? DIR.LEFT : p.dir, bestT = -1;
+    for (const d of DIR_ORDER) {
+      const nc = mod(from.c + d.x, COLS), nr = from.r + d.y;
+      if (!walkable(nc, nr)) continue;
+      const bt = BT[nr * COLS + nc];
+      if (bt > bestT) { bestT = bt; best = d; }
+    }
+    return best;
+  },
+
+  /* ---- Vorausschau per Simulation ------------------------------------
+     Die Käfer bewegen sich deterministisch (außer verängstigt). Für jede
+     mögliche Richtung wird deshalb eine Kopie von Mampfi und den Käfern
+     ROLLOUT Sekunden weitergerechnet – mit der echten Käfer-KI. Mampfi
+     folgt dabei dem Gang und wählt an Kreuzungen das Feld mit dem größten
+     Abstand zu den Käfern. Eine Richtung, in der er gefressen würde, wird
+     verworfen.                                                          */
+  rollout: 3.0,
+  cache: null,
+
+  simulate(game, first) {
+    const pl = Object.assign(Object.create(Mampfi.prototype), game.player);
+    pl.want = first; pl.stall = 0;
+    if (first === opposite(pl.dir)) pl.dir = first;
+    const bugs = game.bugs.map(b => Object.assign(Object.create(Bug.prototype), b));
+    const sim = { player: pl, bugs, mode: game.mode, spec: game.spec, elroy: game.elroy,
+                  frightTimer: game.frightTimer, modeTimer: game.modeTimer, modeIndex: game.modeIndex };
+    const threats = () => bugs.filter(b => b.state === 'active' && !b.frightened);
+    let leg1 = true, minD = Infinity;
+    const steps = Math.round(this.rollout / STEP);
+    for (let i = 0; i < steps; i++) {
+      if (isCentered(pl.x) && isCentered(pl.y)) {
+        const c = Math.floor(pl.x), r = Math.floor(pl.y);
+        const exits = DIR_ORDER.filter(d => d !== opposite(pl.dir) && walkable(c + d.x, r + d.y));
+        if (i === 0) pl.want = first;
+        else if (exits.length === 1) pl.want = exits[0];
+        else if (exits.length > 1) {
+          leg1 = false;
+          let best = exits[0], bd = -1;
+          for (const d of exits) {
+            let m = Infinity;
+            for (const b of threats()) m = Math.min(m, dist2(c + d.x * 2, r + d.y * 2, b.x, b.y));
+            if (m > bd) { bd = m; best = d; }
+          }
+          pl.want = best;
+        }
+      }
+      const v = BASE_SPEED * (sim.frightTimer > 0 ? sim.spec.playerFright : sim.spec.player);
+      pl.update(STEP, v);
+      if (sim.frightTimer > 0) {
+        sim.frightTimer -= STEP;
+        if (sim.frightTimer <= 0) bugs.forEach(b => b.frightened = false);
+      } else if ((sim.modeTimer -= STEP) <= 0 && sim.modeIndex < sim.spec.schedule.length - 1) {
+        // Moduswechsel samt Umkehr wie im echten Spiel
+        sim.modeIndex++;
+        sim.modeTimer = sim.spec.schedule[sim.modeIndex];
+        sim.mode = sim.modeIndex % 2 === 0 ? 'scatter' : 'chase';
+        bugs.forEach(b => { if (b.state === 'active') b.reverseRequested = true; });
+      }
+      for (const b of bugs) {
+        if (b.state === 'nest') continue;
+        b.update(STEP, sim);
+        if (b.state !== 'active') continue;
+        const dd = dist2(pl.x, pl.y, b.x, b.y);
+        if (dd < 0.7) {
+          if (b.frightened && sim.frightTimer > 0.1) { b.state = 'eaten'; b.frightened = false; }
+          else return { alive: false, time: i, minD: 0 };
+        }
+        if (!b.frightened) minD = Math.min(minD, dd);
+      }
+    }
+    return { alive: true, time: steps, minD };
+  },
+
+  /** Liefert die gewünschte Richtung für Mampfi. */
+  decide(game) {
+    const p = game.player;
+    const h = headingTile(p);
+    const key = h.c + ',' + h.r + ',' + p.dir.name;
+    // Nur neu rechnen, wenn sich das Zielfeld ändert (oder alle 10 Frames)
+    if (this.cache && this.cache.key === key && game.time - this.cache.time < 10 * STEP) return this.cache.dir;
+    const pref = this.preferred(game);
+    const centered = isCentered(p.x) && isCentered(p.y);
+    const opts = DIR_ORDER.filter(d => {
+      if (d === opposite(p.dir)) return true;                    // Umkehren geht immer
+      if (!centered && d !== p.dir) return walkable(h.c + d.x, h.r + d.y);
+      const c = centered ? Math.floor(p.x) : h.c, r = centered ? Math.floor(p.y) : h.r;
+      return walkable(c + d.x, r + d.y) || (d === p.dir && !centered);
+    });
+    const results = new Map();
+    for (const d of opts) results.set(d, this.simulate(game, d));
+    let dir;
+    const pr = results.get(pref);
+    if (pr && pr.alive) dir = pref;
+    else {
+      let best = null, bestScore = -Infinity;
+      for (const [d, res] of results) {
+        const score = (res.alive ? 1e6 : res.time * 1000) + Math.min(res.minD, 100);
+        if (score > bestScore) { bestScore = score; best = d; }
+      }
+      dir = best || pref;
+    }
+    this.cache = { key, time: game.time, dir };
+    return dir;
+  },
+};
+
+// ---------------------------------------------------------------------
+// 8. Partikel
+// ---------------------------------------------------------------------
+const Particles = {
+  list: [],
+  spawn(x, y, n, opts) {
+    for (let i = 0; i < n; i++) {
+      const a = opts.ring ? i / n * Math.PI * 2 : Math.random() * Math.PI * 2;
+      const sp = (opts.speed || 2) * (opts.ring ? 1 : 0.4 + Math.random() * 0.8);
+      this.list.push({
+        x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life: opts.life || 0.4, max: opts.life || 0.4,
+        size: opts.size || 1.5, color: opts.color || '#fff',
+        grav: opts.grav || 0, kind: opts.kind || 'dot', rot: Math.random() * 6,
+      });
+    }
+  },
+  update(dt) {
+    for (const p of this.list) {
+      p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.grav * dt; p.rot += dt * 8;
+    }
+    this.list = this.list.filter(p => p.life > 0);
+  },
+  clear() { this.list = []; },
+};
+
+// ---------------------------------------------------------------------
+// 9. Game – Zustandsautomat, Level, Punkte, Kollisionen
+// ---------------------------------------------------------------------
+const FRUITS = [
+  { kind: 'kirsche',  points: 100  },
+  { kind: 'erdbeere', points: 300  },
+  { kind: 'orange',   points: 500  },
+  { kind: 'apfel',    points: 700  },
+  { kind: 'traube',   points: 1000 },
+  { kind: 'birne',    points: 2000 },
+  { kind: 'melone',   points: 3000 },
+  { kind: 'stern',    points: 5000 },
+];
+
+/** Level-Parameter. Geschwindigkeiten als Anteil von BASE_SPEED.
+ *  Abgestimmt mit dem Balancing-Skript (tools/balance.js).           */
+function levelSpec(level) {
+  const L = level;
+  // Gleichmäßige Kurve statt harter Stufen, am Anfang flacher, ab Level 7
+  // nur noch minimal. Abgestimmt mit tools/balance.js (eine frühere harte
+  // Stufe bei Level 5 verdreifachte dort die Todesrate).
+  const RAMP = [0, 0.02, 0.05, 0.08, 0.12, 0.16, 0.20];       // Level 1…7, sanfter Einstieg
+  const ramp = RAMP[Math.min(L - 1, 6)] + Math.min(0.03, Math.max(0, L - 7) * 0.005);
+  return {
+    player:       0.80 + ramp,
+    playerFright: 0.90 + ramp * 0.6,
+    // ab Level 7 holen die Käfer langsam auf (+0,4 Punkte je Level, max. +4)
+    bug:          0.75 + ramp + Math.min(0.04, Math.max(0, L - 7) * 0.004),
+    bugFright:    0.50 + Math.min(0.10, (L - 1) * 0.02),
+    bugTunnel:    0.40 + Math.min(0.10, (L - 1) * 0.02),
+    // Verängstigungsdauer in Sekunden (wird mit dem Level kürzer)
+    fright:       Math.max(1, 6 - (L - 1) * 0.5),
+    // Scatter/Chase-Wechsel (Sekunden), abwechselnd S, C, S, C, ... ; letzter C endlos
+    schedule: L === 1 ? [7, 20, 7, 20, 5, 20, 5, Infinity]
+            : L <= 4  ? [7, 20, 7, 20, 5, 60, 3, Infinity]
+                      : [5, 20, 5, 20, 5, 60, 1, Infinity],
+    // Freilassung im Nest: ab wie vielen gefressenen Samen (Pina, Tiko, Olli)
+    // (Level 2 und 3 bewusst weicher – sonst springt die Todesrate nach Level 1)
+    release: L === 1 ? [0, 30, 60] : L === 2 ? [0, 15, 45] : L === 3 ? [0, 0, 30] : [0, 0, 0],
+    idleRelease: L < 5 ? 4 : 3,   // Sekunden ohne Fressen → nächster Käfer raus
+    elroyDots: Math.min(60, 20 + (L - 1) * 5),
+    fruit: FRUITS[Math.min(L - 1, FRUITS.length - 1)],
+  };
+}
+
+/** Nach welchen Leveln eine Zwischenszene kommt (und welche). */
+function intermissionAfter(level) {
+  if (level === 2) return 0;
+  if (level === 5) return 1;
+  if (level === 9) return 2;
+  if (level > 9 && (level - 9) % 4 === 0) return ((level - 9) / 4) % 3;
+  return -1;
+}
+
+class Game {
+  constructor() {
+    this.player = new Mampfi();
+    this.bugs = [0, 1, 2, 3].map(i => new Bug(i));
+    this.highscore = +(storeGet(STORE.high) || 0) || 0;
+    this.state = 'title';
+    this.stateTimer = 0;
+    this.titleTime = 0;
+    this.time = 0;
+    this.popups = [];
+    this.level = 1;
+    this.score = 0;
+    this.lives = 3;
+    this.spec = levelSpec(1);
+    this.paused = false;
+    this.debug = false;       // KI-Ansicht
+    this.demo = false;        // Autopilot spielt (Demo auf dem Titelbild)
+    this.autopilot = false;   // Autopilot ohne Demo (für Tests)
+    this.mode = 'scatter';
+    this.modeTimer = 0;
+    this.frightTimer = 0;
+    this.freezeTimer = 0;
+    this.elroy = 0;
+    this.fruit = null;
+    this.scene = 0;
+    this.totalDots = 1;
+    this.dotsLeft = 0;
+  }
+
+  newGame(demo = false) {
+    this.demo = demo;
+    Sound.silent = demo;
+    this.level = 1; this.score = 0; this.lives = 3; this.extraLifeGiven = false;
+    this.startLevel(!demo);
+  }
+
+  toTitle() {
+    this.demo = false; Sound.silent = false;
+    this.paused = false;
+    this.titleTime = 0;
+    loadMaze(0);
+    Particles.clear();
+    this.enter('title');
+  }
+
+  startLevel(withIntro) {
+    loadMaze(mazeForLevel(this.level));
+    this.spec = levelSpec(this.level);
+    this.totalDots = countDots();
+    this.dotsLeft = this.totalDots;
+    this.dotsEaten = 0;
+    this.fruitSpawns = 0;
+    this.resetActors(false);
+    this.enter('ready', withIntro ? 4.2 : 2.0);
+    if (withIntro) Sound.intro();
+  }
+
+  /** Figuren auf Startpositionen; afterDeath steuert die Freilassungsregel. */
+  resetActors(afterDeath) {
+    this.player.reset();
+    this.bugs.forEach(b => b.reset());
+    this.modeIndex = 0; this.modeTimer = this.spec.schedule[0]; this.mode = 'scatter';
+    this.frightTimer = 0; this.bugCombo = 0;
+    this.idleTimer = 0;
+    this.fruit = null;
+    this.afterDeath = afterDeath;
+    this.deathDots = 0;
+    this.elroy = 0;
+    this.freezeTimer = 0;
+    this.popups = [];
+    Particles.clear();
+  }
+
+  enter(state, duration = 0) { this.state = state; this.stateTimer = duration; }
+
+  addScore(n) {
+    this.score += n;
+    if (!this.extraLifeGiven && this.score >= 10000) {
+      this.extraLifeGiven = true; this.lives++; Sound.extraLife();
+    }
+    if (!this.demo && this.score > this.highscore) {
+      this.highscore = this.score;
+      storeSet(STORE.high, String(this.highscore));
+    }
+  }
+
+  // ------------------------------ Update ------------------------------
+  update(dt) {
+    this.time += dt;
+    if (this.paused) return;
+    this.popups.forEach(p => p.t -= dt);
+    this.popups = this.popups.filter(p => p.t > 0);
+    Particles.update(dt);
+
+    switch (this.state) {
+      case 'title':
+        this.titleTime += dt;
+        if (this.titleTime > 12) this.newGame(true);     // Demo starten
+        break;
+      case 'ready':
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) this.enter('play');
+        break;
+      case 'play': this.updatePlay(dt); break;
+      case 'dying':
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) {
+          if (this.lives > 0) { this.resetActors(true); this.enter('ready', 2.0); }
+          else if (this.demo) this.toTitle();
+          else this.enter('gameover', 4);
+        }
+        break;
+      case 'levelclear':
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) {
+          const scene = this.demo ? -1 : intermissionAfter(this.level);
+          this.level++;
+          if (this.demo && this.level > 2) { this.toTitle(); break; }
+          if (scene >= 0) { this.scene = scene; this.enter('intermission', 0); Sound.intermission(); }
+          else this.startLevel(false);
+        }
+        break;
+      case 'intermission':
+        this.stateTimer += dt;                       // zählt hier aufwärts
+        if (this.stateTimer >= SCENE_LENGTH) this.startLevel(false);
+        break;
+      case 'gameover':
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) this.toTitle();
+        break;
+    }
+    this.updateSoundLoop();
+  }
+
+  updateSoundLoop() {
+    if (this.state !== 'play') { Sound.setLoop(null); return; }
+    if (this.bugs.some(b => b.state === 'eaten' || b.state === 'entering')) Sound.setLoop('eyes');
+    else if (this.bugs.some(b => b.frightened)) Sound.setLoop('fright');
+    else Sound.setLoop('siren', 1 - this.dotsLeft / this.totalDots);
+  }
+
+  updatePlay(dt) {
+    // Kurzer Stillstand nach dem Fressen eines Käfers (Punkte werden angezeigt)
+    if (this.freezeTimer > 0) {
+      this.freezeTimer -= dt;
+      if (this.freezeTimer <= 0) this.bugs.forEach(b => b.justEaten = false);
+      // andere Augen bewegen sich trotzdem weiter
+      this.bugs.forEach(b => { if (!b.justEaten && (b.state === 'eaten' || b.state === 'entering')) b.update(dt, this); });
+      return;
+    }
+
+    this.updateModes(dt);
+    this.updateRelease(dt);
+
+    const p = this.player;
+    if (this.demo || this.autopilot) p.want = Autopilot.decide(this);
+    const fright = this.frightTimer > 0;
+    p.update(dt, BASE_SPEED * (fright ? this.spec.playerFright : this.spec.player));
+    this.eatAt(p.tileX, p.tileY);
+
+    for (const b of this.bugs) b.update(dt, this);
+
+    // Bonusfrucht
+    if (this.fruit) {
+      this.fruit.t -= dt;
+      if (this.fruit.t <= 0) this.fruit = null;
+      else if (dist2(p.x, p.y, FRUIT_POS.x, FRUIT_POS.y) < 0.5) {
+        const pts = this.spec.fruit.points;
+        this.addScore(pts);
+        this.popups.push({ x: FRUIT_POS.x, y: FRUIT_POS.y, text: String(pts), t: 2, color: '#ffb8ff' });
+        Particles.spawn(FRUIT_POS.x * T, FRUIT_POS.y * T, 10, { kind: 'star', color: '#ffe14d', speed: 60, life: 0.7, size: 3 });
+        this.fruit = null; Sound.fruit();
+      }
+    }
+
+    this.checkCollisions();
+    if (this.state === 'play' && this.dotsLeft === 0) {
+      Sound.setLoop(null); Sound.levelClear();
+      this.enter('levelclear', 2.6);
+    }
+  }
+
+  /** Scatter/Chase-Zeitplan. Pausiert, solange die Käfer verängstigt sind. */
+  updateModes(dt) {
+    if (this.frightTimer > 0) {
+      this.frightTimer -= dt;
+      if (this.frightTimer <= 0) this.bugs.forEach(b => b.frightened = false);
+    } else {
+      this.modeTimer -= dt;
+      if (this.modeTimer <= 0 && this.modeIndex < this.spec.schedule.length - 1) {
+        this.modeIndex++;
+        this.modeTimer = this.spec.schedule[this.modeIndex];
+        this.mode = this.modeIndex % 2 === 0 ? 'scatter' : 'chase';
+        // Bei jedem Moduswechsel drehen alle aktiven Käfer einmal um –
+        // ein sichtbares Signal für den Spieler.
+        this.bugs.forEach(b => { if (b.state === 'active') b.reverseRequested = true; });
+      }
+    }
+    // „Eile“: wenn nur noch wenige Samen übrig sind, wird Rasko schneller
+    // (erst, wenn Olli das Nest verlassen hat).
+    const olliOut = this.bugs[3].state !== 'nest';
+    this.elroy = !olliOut ? 0 : this.dotsLeft <= this.spec.elroyDots / 2 ? 2 : this.dotsLeft <= this.spec.elroyDots ? 1 : 0;
+  }
+
+  /** Freilassung der Käfer aus dem Nest (Reihenfolge Pina → Tiko → Olli). */
+  updateRelease(dt) {
+    this.idleTimer += dt;
+    const waiting = this.bugs.slice(1).find(b => b.state === 'nest');
+    if (!waiting) return;
+    const idx = waiting.i - 1;
+    const limit = this.afterDeath ? [7, 17, 32][idx] : this.spec.release[idx];
+    const count = this.afterDeath ? this.deathDots : this.dotsEaten;
+    if (count >= limit || this.idleTimer >= this.spec.idleRelease) {
+      waiting.state = 'leaving';
+      this.idleTimer = 0;
+    }
+  }
+
+  eatAt(c, r) {
+    if (r < 0 || r >= ROWS) return;
+    const t = maze[r][c];
+    if (t !== '.' && t !== 'o') return;
+    maze[r][c] = ' ';
+    this.dotsLeft--; this.dotsEaten++; this.deathDots++;
+    this.idleTimer = 0;
+    const px = (c + 0.5) * T, py = (r + 0.5) * T;
+    if (t === '.') {
+      this.addScore(10); Sound.chomp();
+      this.player.stall = STEP;                 // 1 Frame Halt pro Samen
+      Particles.spawn(px, py, 3, { color: MAZES[mazeIndex].dot, speed: 40, life: 0.25, size: 1.2 });
+    } else {
+      this.addScore(50); this.startFright();
+      this.player.stall = STEP * 3;             // 3 Frames Halt pro Kraftbeere
+      Particles.spawn(px, py, 16, { ring: true, color: '#ff5fb4', speed: 70, life: 0.5, size: 2 });
+    }
+    // Bonusfrucht nach 70 und 170 gefressenen Samen
+    if ((this.dotsEaten === 70 || this.dotsEaten === 170) && this.fruitSpawns < 2) {
+      this.fruitSpawns++;
+      this.fruit = { t: 9 + Math.random() };
+    }
+  }
+
+  startFright() {
+    Sound.power();
+    this.bugCombo = 0;
+    this.frightTimer = this.spec.fright;
+    for (const b of this.bugs) {
+      if (b.state === 'eaten' || b.state === 'entering') continue;
+      b.frightened = true;
+      if (b.state === 'active') b.reverseRequested = true;   // Umkehr als Signal
+    }
+  }
+
+  checkCollisions() {
+    const p = this.player;
+    for (const b of this.bugs) {
+      if (b.state !== 'active') continue;
+      if (dist2(p.x, p.y, b.x, b.y) > 0.55) continue;
+      if (b.frightened) {
+        // Käfer gefressen: 200, 400, 800, 1600
+        b.frightened = false; b.state = 'eaten'; b.justEaten = true; b.nextDir = null;
+        const pts = 200 * 2 ** this.bugCombo;
+        this.bugCombo = Math.min(3, this.bugCombo + 1);
+        this.addScore(pts);
+        this.popups.push({ x: b.x, y: b.y, text: String(pts), t: 1.0, color: '#7df9ff' });
+        Particles.spawn(b.x * T, b.y * T, 12, { kind: 'shard', color: '#2335d8', speed: 90, life: 0.7, size: 2.5, grav: 220 });
+        this.freezeTimer = 0.7;
+        Sound.eatBug(); vibrate(30);
+      } else {
+        this.lives--;
+        this.enter('dying', 3.0);
+        Sound.setLoop(null);
+        Sound.death(); vibrate([80, 60, 160]);
+        return;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// 10. Darstellung
+// ---------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const FONT = '"Courier New", ui-monospace, monospace';
+let fps = 60;
+
+/** Wände als gefüllte Path2D-Ebenen vorberechnen: helle Außenkante,
+ *  dunkle Füllung. An Seiten, die an einen Gang grenzen, wird eingerückt,
+ *  Ecken mit zwei freien Nachbarseiten werden abgerundet. An „inneren
+ *  Knicken“ (nur die Diagonale frei) wird die Kante nachgezeichnet.      */
+function buildWallPaths(rows) {
+  const isWall = (c, r) => (r < 0 || r >= ROWS || c < 0 || c >= COLS) ? true : rows[r][c] === '#';
+  const outer = new Path2D(), inner = new Path2D(), kneeBright = new Path2D(), kneeCut = new Path2D();
+  const add = (path, inset, rad) => {
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (!isWall(c, r)) continue;
+      const oU = !isWall(c, r - 1), oD = !isWall(c, r + 1), oL = !isWall(c - 1, r), oR = !isWall(c + 1, r);
+      const x0 = c * T + (oL ? inset : 0), y0 = r * T + (oU ? inset : 0);
+      const x1 = (c + 1) * T - (oR ? inset : 0), y1 = (r + 1) * T - (oD ? inset : 0);
+      const radii = [oU && oL ? rad : 0, oU && oR ? rad : 0, oD && oR ? rad : 0, oD && oL ? rad : 0];
+      if (path.roundRect) path.roundRect(x0, y0, x1 - x0, y1 - y0, radii);
+      else path.rect(x0, y0, x1 - x0, y1 - y0);
+    }
+  };
+  add(outer, 3, 6);
+  add(inner, 5.5, 4);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (!isWall(c, r)) continue;
+    for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      if (isWall(c + sx, r) && isWall(c, r + sy) && !isWall(c + sx, r + sy)) {
+        const cx = (c + (sx > 0 ? 1 : 0)) * T, cy = (r + (sy > 0 ? 1 : 0)) * T;
+        kneeBright.rect(sx > 0 ? cx - 5.5 : cx, sy > 0 ? cy - 5.5 : cy, 5.5, 5.5);
+        kneeCut.rect(sx > 0 ? cx - 3 : cx, sy > 0 ? cy - 3 : cy, 3, 3);
+      }
+    }
+  }
+  return { outer, inner, kneeBright, kneeCut };
+}
+const WALLS = MAZES.map(m => buildWallPaths(m.rows));
+
+function text(str, x, y, color, size = 14, align = 'center') {
+  ctx.font = `bold ${size}px ${FONT}`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function drawMaze(game) {
+  const m = MAZES[mazeIndex], w = WALLS[mazeIndex];
+  const flashing = game.state === 'levelclear' && game.stateTimer < 2.0 && Math.floor(game.stateTimer * 5) % 2 === 0;
+  ctx.fillStyle = flashing ? '#ffffff' : m.wall;
+  ctx.fill(w.outer);
+  ctx.fillStyle = flashing ? '#555577' : m.fill;
+  ctx.fill(w.inner);
+  ctx.fillStyle = flashing ? '#ffffff' : m.wall;
+  ctx.fill(w.kneeBright);
+  ctx.fillStyle = '#000';
+  ctx.fill(w.kneeCut);
+  // Nesttür
+  ctx.fillStyle = '#ffb3e6';
+  ctx.fillRect(13 * T, 12 * T + T * 0.55, 2 * T, 3);
+
+  // Samen & Kraftbeeren
+  ctx.fillStyle = m.dot;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (maze[r][c] === '.') ctx.fillRect(c * T + T / 2 - 1.5, r * T + T / 2 - 1.5, 3, 3);
+  }
+  const powerOn = game.state !== 'play' || Math.floor(game.time * 4) % 2 === 0;
+  if (powerOn) for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (maze[r][c] === 'o') drawPowerBerry(c * T + T / 2, r * T + T / 2, game.time);
+  }
+}
+
+function draw(game) {
+  const t = game.time;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+  // ---- HUD oben ----
+  const blink = Math.floor(t * 3) % 2 === 0;
+  text(game.demo ? 'DEMO' : '1UP', 3 * T, 0.8 * T, blink || game.state === 'title' || game.demo ? '#fff' : '#000', 14);
+  text(String(game.score).padStart(2, '0'), 3 * T, 1.9 * T, '#fff', 15);
+  text('HIGHSCORE', VIEW_W / 2, 0.8 * T, '#fff', 14);
+  text(String(game.highscore).padStart(2, '0'), VIEW_W / 2, 1.9 * T, '#fff', 15);
+  text('LEVEL', VIEW_W - 3 * T, 0.8 * T, '#fff', 14);
+  text(String(game.level), VIEW_W - 3 * T, 1.9 * T, '#fff', 15);
+
+  ctx.save();
+  ctx.translate(0, HUD_TOP * T);
+
+  if (game.state === 'title') { drawTitle(game); ctx.restore(); return; }
+  if (game.state === 'intermission') { drawIntermission(game); ctx.restore(); drawBottomHud(game); return; }
+
+  drawMaze(game);
+
+  // ---- Bonusfrucht ----
+  if (game.fruit) {
+    const bob = Math.sin(t * 5) * 1.2;
+    drawShadow(FRUIT_POS.x * T, FRUIT_POS.y * T + 7, 5);
+    drawFruit(game.spec.fruit.kind, FRUIT_POS.x * T, FRUIT_POS.y * T + bob, 1);
+  }
+
+  // ---- Figuren ----
+  const showBugs = game.state === 'ready' || game.state === 'play' ||
+                   (game.state === 'dying' && game.stateTimer > 2.0);
+  if (showBugs) {
+    for (const b of game.bugs) {
+      if (game.freezeTimer > 0 && b.justEaten) continue;   // stattdessen die Punkte
+      drawWrapped(b.x, x => drawBug(b, x * T, b.y * T, game));
+    }
+  }
+  if (game.state === 'dying') {
+    const elapsed = 3.0 - game.stateTimer;
+    if (elapsed < 1.0) drawWrapped(game.player.x, x => drawMampfi(game.player, x * T, game.player.y * T, 0));
+    else drawDeath(game.player.x * T, game.player.y * T, (elapsed - 1.0) / 1.6);
+  } else if (game.state !== 'gameover' && !(game.freezeTimer > 0)) {
+    drawWrapped(game.player.x, x => drawMampfi(game.player, x * T, game.player.y * T, game.state === 'levelclear' ? 0 : 1));
+  }
+
+  drawParticles();
+
+  // ---- Punkte-Popups ----
+  for (const p of game.popups) text(p.text, p.x * T, p.y * T - (1 - Math.min(1, p.t)) * 6, p.color, 11);
+
+  if (game.debug) drawDebug(game);
+
+  // ---- Statustexte ----
+  if (game.state === 'ready') text('BEREIT!', 14 * T, 17.5 * T, '#ffe14d', 16);
+  if (game.state === 'gameover') text('GAME  OVER', 14 * T, 17.5 * T, '#ff3b30', 16);
+  if (game.demo && game.state === 'play' && Math.floor(t * 1.5) % 2 === 0 && !game.fruit) {
+    text('DEMO – TASTE ODER TIPPEN', VIEW_W / 2, 17.5 * T, '#ffe14d', 11);
+  }
+  if (game.paused) {
+    ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, 9 * T, VIEW_W, 7 * T);
+    text('PAUSE', VIEW_W / 2, 11.5 * T, '#ffe14d', 22);
+    text('P / Esc / Tippen zum Weiterspielen', VIEW_W / 2, 13.5 * T, '#fff', 12);
+  }
+  ctx.restore();
+  drawBottomHud(game);
+}
+
+function drawBottomHud(game) {
+  const by = (HUD_TOP + ROWS) * T + T;
+  // angezeigt werden die Reserveleben (das aktive Leben steht im Labyrinth)
+  const lifeFigure = { face: DIR.RIGHT, mouth: 1.2 };
+  for (let i = 0; i < Math.min(Math.max(0, game.lives - 1), 6); i++) {
+    drawMampfi(lifeFigure, 2 * T + i * 1.6 * T, by, 0, 0.85);
+  }
+  const fruitsShown = [];
+  for (let l = Math.max(1, game.level - 6); l <= game.level; l++) fruitsShown.push(levelSpec(l).fruit.kind);
+  fruitsShown.forEach((k, i) => drawFruit(k, VIEW_W - 2 * T - i * 1.6 * T, by, 0.9));
+  if (game.state === 'ready') text(MAZES[mazeIndex].name.toUpperCase(), VIEW_W / 2, by, MAZES[mazeIndex].wall, 12);
+  else if (Sound.muted) text('TON AUS', VIEW_W / 2, by, '#888', 11);
+}
+
+/** Figuren am Tunnelrand doppelt zeichnen, damit der Übergang weich ist. */
+function drawWrapped(x, fn) {
+  fn(x);
+  if (x < 1) fn(x + COLS);
+  else if (x > COLS - 1) fn(x - COLS);
+}
+
+function drawShadow(x, y, w) {
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.ellipse(x, y, w, w * 0.35, 0, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawPowerBerry(x, y, t, s = 1) {
+  const glow = 0.6 + 0.4 * Math.sin(t * 6);
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+  ctx.fillStyle = `rgba(255,120,200,${0.25 * glow})`;
+  ctx.beginPath(); ctx.arc(0, 0, 8, 0, Math.PI * 2); ctx.fill();
+  const g = ctx.createRadialGradient(-2, -2, 0.5, 0, 0, 6);
+  g.addColorStop(0, '#ffd0ec'); g.addColorStop(0.35, '#ff5fb4'); g.addColorStop(1, '#b8206e');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, 5.5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#5bd35b'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0, -5); ctx.quadraticCurveTo(1, -7, 3, -8); ctx.stroke();
+  ctx.fillStyle = '#5bd35b';
+  ctx.beginPath(); ctx.ellipse(3.5, -7.5, 2.2, 1, -0.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+/** Mampfi: runder, limettengrüner Kerl mit Augen, Wangen und Mund. */
+function drawMampfi(p, x, y, animate = 1, scale = 1) {
+  const R = 7.2 * scale;
+  const f = p.face || DIR.LEFT;
+  const ang = Math.atan2(f.y, f.x);
+  const open = animate ? Math.abs(Math.sin(p.mouth)) : 0.6;
+  const hop = animate ? Math.abs(Math.sin(p.mouth * 0.5)) * 0.8 * scale : 0;
+  drawShadow(x, y + R * 1.05, R * 0.8);
+  ctx.save();
+  ctx.translate(x, y - hop);
+  // Füßchen
+  ctx.fillStyle = '#4f8f22';
+  const step = animate ? Math.sin(p.mouth * 0.9) * 1.2 * scale : 0;
+  ctx.beginPath(); ctx.ellipse(-R * 0.45, R * 0.9 + step, R * 0.32, R * 0.17, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(R * 0.45, R * 0.9 - step, R * 0.32, R * 0.17, 0, 0, Math.PI * 2); ctx.fill();
+  // Körper mit Verlauf und dunkler Kontur
+  const g = ctx.createRadialGradient(-R * 0.35, -R * 0.4, R * 0.1, 0, 0, R);
+  g.addColorStop(0, '#d6fa9e'); g.addColorStop(0.5, '#9be24a'); g.addColorStop(1, '#5fae22');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#3f7a14'; ctx.lineWidth = 0.8 * scale; ctx.stroke();
+  // Wangen
+  ctx.fillStyle = 'rgba(255,120,120,0.45)';
+  if (f.y === 0) { ctx.beginPath(); ctx.arc(f.x * R * 0.45, R * 0.15, R * 0.17, 0, Math.PI * 2); ctx.fill(); }
+  else for (const s of [-1, 1]) { ctx.beginPath(); ctx.arc(s * R * 0.55, R * 0.2, R * 0.15, 0, Math.PI * 2); ctx.fill(); }
+  // Mund: dunkle Ellipse an der Vorderseite, öffnet sich rhythmisch
+  ctx.save();
+  ctx.rotate(ang);
+  ctx.fillStyle = '#3b0d12';
+  ctx.beginPath();
+  ctx.ellipse(R * 0.55, 0, R * 0.38, R * (0.08 + 0.42 * open), 0, 0, Math.PI * 2);
+  ctx.fill();
+  if (open > 0.4) {
+    ctx.fillStyle = '#ff6f7d';
+    ctx.beginPath(); ctx.ellipse(R * 0.6, R * 0.25 * open, R * 0.2, R * 0.1, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  // Augen (oben, leicht in Blickrichtung verschoben)
+  const ex = f.x * R * 0.25, ey = f.y * R * 0.15 - R * 0.35;
+  for (const s of [-1, 1]) {
+    const ox = (f.y !== 0 ? s * R * 0.38 : s * R * 0.32 + ex * 0.3) + ex * 0.5;
+    const px = ox + f.x * 1.2 * scale, py = ey + f.y * 1.2 * scale;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(ox, ey, R * 0.27, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#123';
+    ctx.beginPath(); ctx.arc(px, py, R * 0.13, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(px - R * 0.05, py - R * 0.06, R * 0.05, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/** Tod-Animation: Mampfi dreht sich, schrumpft und zerfällt in Funken. */
+function drawDeath(x, y, k) {
+  k = clamp(k, 0, 1);
+  ctx.save(); ctx.translate(x, y);
+  if (k < 0.7) {
+    const s = 1 - k / 0.7;
+    ctx.rotate(k * 14);
+    ctx.scale(s, s * (1 - 0.4 * Math.sin(k * 20) ** 2));
+    drawMampfi({ face: DIR.DOWN, mouth: 0 }, 0, 0, 0);
+  } else {
+    const q = (k - 0.7) / 0.3;
+    ctx.strokeStyle = `rgba(200,255,140,${1 - q})`; ctx.lineWidth = 1.5;
+    for (let i = 0; i < 10; i++) {
+      const a = i / 10 * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * (2 + q * 6), Math.sin(a) * (2 + q * 6));
+      ctx.lineTo(Math.cos(a) * (4 + q * 11), Math.sin(a) * (4 + q * 11));
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/** Käfer: ovaler Panzer mit Mittelnaht, Glanz, Kopf, Fühlern, sechs Beinen.
+ *  Verängstigt: dunkelblau, zittriger Mund; kurz vor Ende blinkend.
+ *  Gefressen: nur noch die Augen.                                      */
+function drawBug(b, x, y, game, opts = {}) {
+  const eyesOnly = b.state === 'eaten' || b.state === 'entering';
+  const fright = b.frightened && !eyesOnly;
+  const endBlink = fright && game.frightTimer < 2 && Math.floor(game.time * 8) % 2 === 0;
+  // Blickrichtung: die schon geplante nächste Abzweigung (Vorausschau)
+  const d = (b.nextDir && b.state === 'active' ? b.nextDir : b.dir) || DIR.DOWN;
+  const look = d === DIR.NONE ? DIR.DOWN : d;
+  const wig = Math.sin(b.anim * 18);
+  if (!eyesOnly) drawShadow(x, y + 8.5, 7);
+  ctx.save(); ctx.translate(x, y);
+  if (opts.flip) ctx.rotate(Math.PI);
+
+  if (!eyesOnly) {
+    const shell = fright ? (endBlink ? '#f2f2ff' : '#2335d8') : b.color;
+    const shell2 = fright ? (endBlink ? '#c9c9ff' : '#111c80') : b.shell2;
+    // Beine
+    ctx.strokeStyle = fright ? (endBlink ? '#ff5050' : '#8aa0ff') : '#2a1a10';
+    ctx.lineWidth = 1.4; ctx.lineCap = 'round';
+    for (let i = -1; i <= 1; i++) {
+      const yy = i * 3.2 + 1.5;
+      const w = (i % 2 === 0 ? wig : -wig) * (opts.flip ? 3 : 1.6);
+      ctx.beginPath(); ctx.moveTo(-4, yy); ctx.lineTo(-7, yy + w * 0.5 + i); ctx.lineTo(-8.8, yy + w + i * 1.6); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(4, yy); ctx.lineTo(7, yy - w * 0.5 + i); ctx.lineTo(8.8, yy - w + i * 1.6); ctx.stroke();
+    }
+    // Fühler mit Knöpfchen
+    ctx.beginPath(); ctx.moveTo(-2, -6); ctx.quadraticCurveTo(-4, -10, -6 + wig * 0.6, -10.5); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(2, -6); ctx.quadraticCurveTo(4, -10, 6 - wig * 0.6, -10.5); ctx.stroke();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.beginPath(); ctx.arc(-6 + wig * 0.6, -10.5, 1.1, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(6 - wig * 0.6, -10.5, 1.1, 0, Math.PI * 2); ctx.fill();
+    // Kopf
+    ctx.fillStyle = fright ? shell2 : '#2a1a10';
+    ctx.beginPath(); ctx.ellipse(0, -5.2, 4.6, 3.4, 0, 0, Math.PI * 2); ctx.fill();
+    // Panzer mit Verlauf
+    const g = ctx.createLinearGradient(-6, -4, 6, 8);
+    g.addColorStop(0, shell); g.addColorStop(1, shell2);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(0, 1.8, 6.8, 6.6, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = shell2; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(0, -4.4); ctx.lineTo(0, 8.2); ctx.stroke();
+    // Glanzlicht
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath(); ctx.ellipse(-3.2, -1.2, 1.8, 1.0, -0.6, 0, Math.PI * 2); ctx.fill();
+    // Punkte auf dem Panzer
+    if (!fright) {
+      ctx.fillStyle = shell2;
+      for (const [px, py] of [[-3.3, 1.8], [3.3, 0.6], [-2.6, 5.2], [2.6, 4.6]]) {
+        ctx.beginPath(); ctx.arc(px, py, 1.1, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+
+  if (fright) {
+    // ängstliches Gesicht
+    const fc = endBlink ? '#ff3030' : '#ffd0a0';
+    ctx.fillStyle = fc;
+    ctx.fillRect(-2.6, -6.4, 1.6, 1.6); ctx.fillRect(1.0, -6.4, 1.6, 1.6);
+    ctx.strokeStyle = fc; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= 6; i++) ctx.lineTo(-5 + i * 1.66, 3 + (i % 2 ? -1 : 1));
+    ctx.stroke();
+  } else {
+    // Augen: weiß mit Pupille in (geplanter) Laufrichtung
+    const ey = eyesOnly ? 0 : -5.6;
+    for (const s of [-1, 1]) {
+      const ex = s * (eyesOnly ? 3 : 2.3);
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.ellipse(ex + look.x * 0.6, ey + look.y * 0.6, eyesOnly ? 2.6 : 2.0, eyesOnly ? 3.1 : 2.3, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#1a2cff';
+      ctx.beginPath(); ctx.arc(ex + look.x * 1.4, ey + look.y * 1.4, eyesOnly ? 1.4 : 1.1, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/** Bonusfrüchte, einfache Vektorgrafiken. */
+function drawFruit(kind, x, y, s) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+  const circle = (cx, cy, r, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); };
+  const stem = (x0, y0, x1, y1, col = '#5a3a1a') => { ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); };
+  switch (kind) {
+    case 'kirsche':
+      stem(-3, 2, 2, -6); stem(3, 3, 2, -6);
+      circle(-3.5, 3, 3.6, '#e3262c'); circle(3.5, 4, 3.6, '#c71d24'); circle(-4.5, 2, 1, '#fff'); break;
+    case 'erdbeere':
+      ctx.fillStyle = '#e8283a';
+      ctx.beginPath(); ctx.moveTo(-6, -3); ctx.quadraticCurveTo(0, -6, 6, -3); ctx.quadraticCurveTo(4, 5, 0, 7); ctx.quadraticCurveTo(-4, 5, -6, -3); ctx.fill();
+      ctx.fillStyle = '#ffe08a'; for (const [a, b] of [[-3, -1], [1, -1], [-1, 2], [3, 2], [0, 5]]) ctx.fillRect(a, b, 1, 1);
+      ctx.fillStyle = '#3cb043'; ctx.fillRect(-4, -6, 8, 2); break;
+    case 'orange':
+      circle(0, 1, 6, '#ff9a1a'); circle(-2, -1, 1.4, '#ffd08a'); stem(0, -5, 1, -7, '#3cb043'); break;
+    case 'apfel':
+      circle(-2, 1, 5, '#d92b2b'); circle(2, 1, 5, '#d92b2b'); stem(0, -3, 1, -7); circle(-3, -1, 1.2, '#ffb0b0'); break;
+    case 'traube':
+      for (const [a, b] of [[-3, -2], [0, -2], [3, -2], [-1.5, 1], [1.5, 1], [0, 4]]) circle(a, b, 2.2, '#8a3cc8');
+      stem(0, -4, 0, -7, '#3cb043'); break;
+    case 'birne':
+      circle(0, 3, 4.8, '#c8d838'); circle(0, -1.5, 3.2, '#c8d838'); stem(0, -4.5, 1, -7.5); break;
+    case 'melone':
+      circle(0, 1, 6, '#2f9a3a'); ctx.strokeStyle = '#a6e07a'; ctx.lineWidth = 1;
+      for (const a of [-3, 0, 3]) { ctx.beginPath(); ctx.moveTo(a, -4.5); ctx.lineTo(a, 6.5); ctx.stroke(); } break;
+    case 'stern':
+      ctx.fillStyle = '#ffe14d'; ctx.beginPath();
+      for (let i = 0; i < 10; i++) { const r = i % 2 ? 2.8 : 7, a = -Math.PI / 2 + i * Math.PI / 5; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
+      ctx.closePath(); ctx.fill(); break;
+  }
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of Particles.list) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.color;
+    if (p.kind === 'star') {
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+      ctx.fillRect(-p.size, -0.6, p.size * 2, 1.2); ctx.fillRect(-0.6, -p.size, 1.2, p.size * 2);
+      ctx.restore();
+    } else if (p.kind === 'shard') {
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+      ctx.beginPath(); ctx.moveTo(-p.size, -p.size * 0.6); ctx.lineTo(p.size, 0); ctx.lineTo(-p.size * 0.4, p.size); ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+/** KI-Ansicht (Taste I oder F2): Zielkacheln, Ziellinien, geplante
+ *  Abzweigung, Modus und Timer – macht die Käfer-KI live nachvollziehbar. */
+function drawDebug(game) {
+  ctx.save();
+  // Gefahrenzone des Autopiloten, falls aktiv
+  if (game.demo || game.autopilot) {
+    ctx.fillStyle = 'rgba(255,0,0,0.13)';
+    for (let i = 0; i < COLS * ROWS; i++) if (Autopilot.danger[i]) ctx.fillRect((i % COLS) * T, Math.floor(i / COLS) * T, T, T);
+  }
+  for (const b of game.bugs) {
+    if (b.state !== 'active' && b.state !== 'eaten') continue;
+    const tgt = b.currentTarget(game);
+    const bx = b.x * T, by = b.y * T;
+    ctx.strokeStyle = b.color; ctx.fillStyle = b.color; ctx.lineWidth = 1;
+    if (tgt) {
+      const tx = (tgt.c + 0.5) * T, ty = (tgt.r + 0.5) * T;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(tx, ty); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(tgt.c * T + 1, tgt.r * T + 1, T - 2, T - 2);
+      const chasing = b.state === 'active' && game.mode === 'chase';
+      // Tiko: Drehpunkt P und Spiegelachse Rasko → Ziel
+      if (b.i === 2 && chasing) {
+        const p = game.player, f = p.face;
+        const pvx = (p.tileX + f.x * 2 + 0.5) * T, pvy = (p.tileY + f.y * 2 + 0.5) * T;
+        ctx.globalAlpha = 0.6; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(game.bugs[0].x * T, game.bugs[0].y * T); ctx.lineTo(tx, ty); ctx.stroke();
+        ctx.beginPath(); ctx.arc(pvx, pvy, 3, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      // Olli: 8-Kachel-Radius um Mampfi
+      if (b.i === 3 && chasing) {
+        ctx.globalAlpha = 0.35; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(game.player.x * T, game.player.y * T, 8 * T, 0, Math.PI * 2); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    }
+    // geplante Abzweigung als Pfeil auf der nächsten Kachel
+    if (b.nextDir && b.state === 'active') {
+      const h = headingTile(b);
+      const cx = (h.c + 0.5) * T, cy = (h.r + 0.5) * T, d = b.nextDir;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + d.x * 6, cy + d.y * 6); ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx, cy, 1.8, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.restore();
+  // Statuszeile direkt über dem Labyrinth
+  const modeTxt = game.frightTimer > 0 ? 'ANGST ' + game.frightTimer.toFixed(1)
+    : game.mode.toUpperCase() + ' ' + (isFinite(game.modeTimer) ? game.modeTimer.toFixed(1) : '∞');
+  const info = `${modeTxt}  EILE ${game.elroy}  SAMEN ${game.dotsLeft}  FPS ${fps}`;
+  ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(0, -T * 0.9, VIEW_W, T * 0.9);
+  text(info, VIEW_W / 2, -T * 0.45, '#9f9', 10);
+}
+
+// ---------------- Zwischenszenen (eigene Kurzgeschichten) ----------------
+const SCENE_LENGTH = 8.5;
+const SCENE_TITLES = ['DIE VERFOLGUNG', 'DIE PARADE', 'DER STOLPERSTEIN'];
+
+function drawIntermission(game) {
+  const t = game.stateTimer, s = game.scene;
+  const y = 15 * T;
+  const fakeGame = { frightTimer: 9, time: game.time };
+  const bug = (i, x, dir, extra = {}) =>
+    drawBug({ ...BUG_DEFS[i], i, state: 'active', frightened: !!extra.frightened, dir, nextDir: null, anim: game.time + i },
+            x, y + (extra.dy || 0), fakeGame, extra);
+  const mampfi = (x, dir, scale = 1, dy = 0) =>
+    drawMampfi({ face: dir, mouth: game.time * 14 }, x, y + dy - (scale - 1) * 6, 1, scale);
+
+  // Bühne: Boden aus Samen
+  ctx.fillStyle = MAZES[mazeIndex].dot;
+  for (let c = 0; c < COLS; c++) ctx.fillRect(c * T + T / 2 - 1, y + 13, 2, 2);
+  text(SCENE_TITLES[s], VIEW_W / 2, 8 * T, '#ffe14d', 16);
+  text('Zwischenspiel – Taste oder Tippen überspringt', VIEW_W / 2, 26 * T, '#667', 10);
+
+  if (s === 0) {
+    // Rasko jagt Mampfi nach links … dann kommt Mampfi riesig zurück.
+    if (t < 4) {
+      const x = VIEW_W + 20 - t * 150;
+      mampfi(x, DIR.LEFT);
+      bug(0, x + 46, DIR.LEFT);
+    } else if (t > 4.3) {
+      const k = t - 4.3;
+      const x = -60 + k * 125;
+      bug(0, x + 95 + k * 25, DIR.RIGHT, { frightened: true });
+      mampfi(x, DIR.RIGHT, 2.6);
+    }
+  } else if (s === 1) {
+    // Die Käfer marschieren, Mampfi folgt mit einer riesigen Kraftbeere.
+    const scared = t > 4.2;
+    for (let i = 0; i < 4; i++) {
+      const bx = -30 + t * 70 - i * 30 + (scared ? (t - 4.2) ** 2 * 60 : 0);
+      bug(i, bx, DIR.RIGHT, { frightened: scared, dy: Math.sin(game.time * 10 + i) * 1.2 });
+    }
+    const mx = -180 + t * 70;
+    mampfi(mx, DIR.RIGHT);
+    drawPowerBerry(mx + 16, y - 10, game.time, 1.5);
+    if (scared && t < 6) text('!', mx + 140, y - 26, '#fff', 18);
+  } else {
+    // Rasko stolpert über einen Stein und landet strampelnd auf dem Rücken.
+    const stoneX = VIEW_W * 0.45;
+    ctx.fillStyle = '#8a8f99';
+    ctx.beginPath(); ctx.ellipse(stoneX, y + 7, 7, 4.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#b5bac4';
+    ctx.beginPath(); ctx.ellipse(stoneX - 2, y + 5.5, 3, 1.5, 0, 0, Math.PI * 2); ctx.fill();
+    const mx = VIEW_W + 20 - t * 120;
+    const jump = Math.abs(mx - stoneX) < 22 ? Math.sin((mx - stoneX + 22) / 44 * Math.PI) * 14 : 0;
+    const rx = VIEW_W + 70 - t * 120;
+    if (rx > stoneX + 14) {
+      mampfi(mx, DIR.LEFT, 1, -jump);
+      bug(0, rx, DIR.LEFT);
+    } else {
+      const k = (stoneX + 14 - rx) / 120;      // Sekunden seit dem Sturz
+      bug(0, stoneX - 6, DIR.LEFT, { flip: true, dy: -2 });
+      text('HOPPLA!', stoneX, y - 30, '#ff3b30', 13);
+      // Mampfi bremst, dreht um und schaut zurück
+      const stopX = stoneX - 70;
+      const mxx = Math.max(mx, stopX);
+      mampfi(mxx, k > 1.2 ? DIR.RIGHT : DIR.LEFT, 1, -jump);
+      if (k > 1.6) text('?!', stopX, y - 22, '#9be24a', 12);
+    }
+  }
+}
+
+function drawTitle(game) {
+  const t = game.time;
+  text('KÄFERJAGD', VIEW_W / 2, 2.5 * T, '#9be24a', 34);
+  text('Ein Labyrinth-Arcadespiel', VIEW_W / 2, 4.6 * T, '#ffd9a8', 12);
+
+  text('DIE KÄFER', VIEW_W / 2, 7 * T, '#fff', 14);
+  const info = [
+    'jagt dich direkt',
+    'lauert 4 Felder vor dir',
+    'kesselt dich mit Rasko ein',
+    'jagt nur aus der Ferne',
+  ];
+  game.bugs.forEach((b, i) => {
+    const yy = (9 + i * 2.3) * T;
+    const fake = { ...b, state: 'active', frightened: false, dir: DIR.RIGHT, nextDir: null, anim: t + i };
+    drawBug(fake, 4 * T, yy, game);
+    text(b.name.toUpperCase(), 6 * T, yy - 4, b.color, 13, 'left');
+    text(`– ${b.role}: ${info[i]}`, 6 * T, yy + 8, '#bbb', 10, 'left');
+  });
+
+  // Punkte-Legende
+  const ly = 19.2 * T;
+  ctx.fillStyle = '#ffd9a8'; ctx.fillRect(9 * T - 1.5, ly - 1.5, 3, 3);
+  text('Samen  10', 10 * T, ly, '#fff', 12, 'left');
+  drawPowerBerry(9 * T, ly + 1.6 * T, t);
+  text('Kraftbeere  50', 10 * T, ly + 1.6 * T, '#fff', 12, 'left');
+
+  // Kleine Animation: Mampfi läuft hin und her
+  const demoX = VIEW_W / 2 + Math.sin(t * 0.8) * 8 * T;
+  const demoDir = Math.cos(t * 0.8) >= 0 ? DIR.RIGHT : DIR.LEFT;
+  drawMampfi({ face: demoDir, mouth: t * 14 }, demoX, 23.5 * T, 1);
+
+  if (Math.floor(t * 2) % 2 === 0) text('ENTER / LEERTASTE / TIPPEN', VIEW_W / 2, 25.8 * T, '#ffe14d', 14);
+  text('Pfeiltasten / WASD · Wischen · Steuerkreuz', VIEW_W / 2, 27.5 * T, '#9aa', 11);
+  text('P Pause · M Ton · I KI-Ansicht', VIEW_W / 2, 28.8 * T, '#9aa', 11);
+}
+
+// ---------------------------------------------------------------------
+// 11. Eingabe, Skalierung, Steuerkreuz, Game-Loop
+// ---------------------------------------------------------------------
+const game = new Game();
+const pad = document.getElementById('pad');
+const padToggle = document.getElementById('padToggle');
+let isTouch = ('ontouchstart' in window) || (window.matchMedia && matchMedia('(pointer: coarse)').matches);
+let padWanted = storeGet(STORE.pad) !== 'off';
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const padOn = isTouch && padWanted;
+  const portrait = window.innerHeight > window.innerWidth * 1.2;
+  const reserve = padOn && portrait ? 200 : 0;
+  pad.classList.toggle('on', padOn);
+  pad.classList.toggle('overlay', padOn && !portrait);
+  padToggle.classList.toggle('on', isTouch);
+  padToggle.textContent = padOn ? 'PAD ✓' : 'PAD';
+  const s = Math.min(window.innerWidth / VIEW_W, (window.innerHeight - reserve) / VIEW_H);
+  canvas.style.width = Math.floor(VIEW_W * s) + 'px';
+  canvas.style.height = Math.floor(VIEW_H * s) + 'px';
+  canvas.width = Math.floor(VIEW_W * s * dpr);
+  canvas.height = Math.floor(VIEW_H * s * dpr);
+  ctx.setTransform(s * dpr, 0, 0, s * dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/** Jede Eingabe: Ton freischalten; Demo/Zwischenszene ggf. beenden.
+ *  Gibt true zurück, wenn die Eingabe damit „verbraucht“ ist.          */
+function anyInput() {
+  Sound.init();
+  if (game.state === 'title') game.titleTime = 0;
+  if (game.demo) { game.toTitle(); return true; }
+  if (game.state === 'intermission') { game.startLevel(false); return true; }
+  return false;
+}
+function steer(d) {
+  if (anyInput()) return;
+  game.player.want = d;
+}
+function startOrContinue() {
+  if (anyInput()) return;
+  if (game.state === 'title') game.newGame();
+  else if (game.paused) game.paused = false;
+}
+function toggleDebug() { game.debug = !game.debug; }
+
+const KEYMAP = {
+  ArrowUp: DIR.UP, KeyW: DIR.UP,
+  ArrowDown: DIR.DOWN, KeyS: DIR.DOWN,
+  ArrowLeft: DIR.LEFT, KeyA: DIR.LEFT,
+  ArrowRight: DIR.RIGHT, KeyD: DIR.RIGHT,
+};
+window.addEventListener('keydown', e => {
+  const d = KEYMAP[e.code];
+  if (d) { steer(d); e.preventDefault(); return; }
+  if (e.repeat) return;
+  switch (e.code) {
+    case 'Enter': case 'Space': startOrContinue(); e.preventDefault(); break;
+    case 'KeyP': case 'Escape':
+      if (anyInput()) break;
+      if (game.state !== 'title' && game.state !== 'intermission') {
+        game.paused = !game.paused;
+        if (game.paused) Sound.setLoop(null);
+      }
+      break;
+    case 'KeyM': Sound.init(); Sound.toggleMute(); break;
+    case 'KeyI': case 'F2': toggleDebug(); e.preventDefault(); break;
+    default: if (game.demo) anyInput();
+  }
+});
+
+// Touch: Wischgeste setzt die Richtung, Tippen startet/setzt fort.
+let touchStart = null;
+canvas.addEventListener('touchstart', e => {
+  if (!isTouch) { isTouch = true; resize(); }
+  const tt = e.changedTouches[0];
+  touchStart = { x: tt.clientX, y: tt.clientY, used: false };
+  Sound.init();
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  if (!touchStart) return;
+  const tt = e.changedTouches[0];
+  const dx = tt.clientX - touchStart.x, dy = tt.clientY - touchStart.y;
+  if (Math.hypot(dx, dy) > 18) {
+    steer(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? DIR.RIGHT : DIR.LEFT) : (dy > 0 ? DIR.DOWN : DIR.UP));
+    touchStart = { x: tt.clientX, y: tt.clientY, used: true };   // mehrere Wischer in einer Geste
+  }
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchend', e => {
+  if (touchStart && !touchStart.used) startOrContinue();
+  touchStart = null;
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('mousedown', () => startOrContinue());
+
+// Steuerkreuz
+for (const btn of pad.querySelectorAll('button')) {
+  const d = DIR[btn.dataset.dir];
+  btn.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    btn.classList.add('down');
+    if (game.state === 'title') { startOrContinue(); return; }
+    if (game.paused) game.paused = false;
+    steer(d);
+  });
+  const up = () => btn.classList.remove('down');
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointerleave', up);
+  btn.addEventListener('pointercancel', up);
+}
+padToggle.addEventListener('click', () => {
+  padWanted = !padWanted;
+  storeSet(STORE.pad, padWanted ? 'on' : 'off');
+  resize();
+});
+
+// Hintergrund-Tab → automatisch pausieren
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && !['title', 'intermission'].includes(game.state) && !game.demo) {
+    game.paused = true; Sound.setLoop(null);
+  }
+});
+
+// Fester Zeitschritt: Logik läuft deterministisch mit 60 Hz, gezeichnet
+// wird mit der Bildwiederholrate des Monitors.
+let last = performance.now(), acc = 0, fpsAcc = 0, fpsFrames = 0;
+function frame(now) {
+  const dt = Math.max(0, (now - last) / 1000);
+  acc += Math.min(0.25, dt);
+  last = now;
+  fpsAcc += dt; fpsFrames++;
+  if (fpsAcc >= 0.5) { fps = Math.round(fpsFrames / fpsAcc); fpsAcc = 0; fpsFrames = 0; }
+  let n = 0;
+  while (acc >= STEP && n++ < 8) { game.update(STEP); acc -= STEP; }
+  draw(game);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Test-Schnittstelle für automatisierte Prüfungen (Konsole/Playwright)
+window.__kaeferjagd = { game, maze: () => maze, MAZES, DIR, Autopilot, loadMaze, levelSpec, headingTile, Particles };
+</script>
+</body>
+</html>
