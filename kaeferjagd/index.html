@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Käferjagd – Labyrinth-Arcade</title>
+<meta name="claude:search" content="Käferjagd ist ein Labyrinth-Arcadespiel im Retro-Stil: Der grüne Mampfi frisst Samen in einem blauen Neon-Labyrinth, während vier bunte Käfer ihn mit unterschiedlichen Jagdstrategien verfolgen. Kraftbeeren machen die Käfer kurz fressbar. Gesteuert wird mit Pfeiltasten, WASD oder Wischgesten; ein Maze-Chase-Spiel im Stil klassischer Achtziger-Automaten.">
 <style>
   html, body {
     margin: 0; height: 100%; background: #000; overflow: hidden;
@@ -571,7 +572,7 @@ class Game {
   constructor() {
     this.player = new Mampfi();
     this.bugs = [0, 1, 2, 3].map(i => new Bug(i));
-    this.highscore = +(localStorage.getItem(HIGHSCORE_KEY) || 0);
+    try { this.highscore = +(localStorage.getItem(HIGHSCORE_KEY) || 0) || 0; } catch (e) { this.highscore = 0; }
     this.state = 'title';
     this.time = 0;
     this.popups = [];
